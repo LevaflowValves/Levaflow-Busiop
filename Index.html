@@ -77,7 +77,7 @@ td:hover > .hoverPeekPop { display:block; }
 // sessionStorage guard prevents a reload loop if version.txt is ever
 // missing, unreachable, or the network is offline.
 (function(){
-  var APP_BUILD_VERSION = "2026-11-30T04:00:00Z";
+  var APP_BUILD_VERSION = "2026-12-01T08:00:00Z";
   // Published so the app can read it — issue reports record the build they
   // were raised on, which answers a good share of them outright. ONE source:
   // declaring a second copy in the app script would drift on the first build
@@ -3501,9 +3501,25 @@ const MASTER_USES = { model_tbl:["model",[["bom","model"],["estimates","model"]]
   item_tbl:["item",[["model_tbl","item"],["bom","item"],["component_item_tbl","item"]]], size_tbl:["size",[["model_tbl","size"],["bom","size"]]],
   component_item_tbl:["component",[["bom","component"],["subassembly_tbl","component"]]], subassembly_tbl:["sub_assembly",[["bom","sub_assembly"]]],
   materials_shape:["shape",[["bom","material_shape"],["material_spec","material_shape"],["material_rates","material_shape"],["estimate_lines","material_shape"]]],
-  material_spec:["material_spec",[["bom","material_spec"],["material_rates","material_spec"],["estimate_lines","material_spec"]]],
-  grade_tbl:["material_grade",[["material_rates","material_grade"],["estimate_lines","grade"]]], uom_tbl:["uom",[["bom","uom"],["material_rates","uom"]]] };
-const MASTER_USE_LABEL = { bom:"BOM lines", estimates:"quote / contract Sl Nos", model_tbl:"models", item_tbl:"items", component_item_tbl:"components", subassembly_tbl:"sub-assemblies", material_spec:"material specs", material_rates:"material rates", estimate_lines:"quote / contract BOM lines" };
+  material_spec:["material_spec",[["bom","material_spec"],["material_rates","material_spec"],["estimate_lines","material_spec"],["po_register_items","spec"],["grn_items","spec"],["inv_item_tbl","spec"]]],
+  grade_tbl:["material_grade",[["material_rates","material_grade"],["estimate_lines","grade"],["po_register_items","grade"],["grn_items","grade"],["inv_item_tbl","grade"]]], uom_tbl:["uom",[["bom","uom"],["material_rates","uom"]]] };
+const MASTER_USE_LABEL = { po_register_items:"PO lines", grn_items:"GRN lines", inv_item_tbl:"stock items", bom:"BOM lines", estimates:"quote / contract Sl Nos", model_tbl:"models", item_tbl:"items", component_item_tbl:"components", subassembly_tbl:"sub-assemblies", material_spec:"material specs", material_rates:"material rates", estimate_lines:"quote / contract BOM lines" };
+// 2026-12-01T03:00:00Z: Setup › BOM takes shape and spec only from the masters (spec must belong to that shape). New masters are
+// made in Setup › Raw material (or by a master request), never from the BOM grid. Checks only lines whose shape/spec changed.
+let BOM_MC = null;
+async function bomMasterErr(lines){
+  const ch = (lines||[]).filter(Boolean); if(!ch.length) return "";
+  if(!BOM_MC || Date.now()-BOM_MC.at>60000){ const [sh, sp] = await Promise.all([fetchAll("materials_shape","shape,qc_family"), fetchAll("material_spec","material_spec,material_shape")]);
+    BOM_MC = { at:Date.now(), sh:new Map((sh||[]).map(s=>[String(s.shape||"").trim().toLowerCase(), s.qc_family||""])), sp:(sp||[]).map(s=>({ n:String(s.material_spec||"").trim().toLowerCase(), s:String(s.material_shape||"").trim().toLowerCase() })) }; }
+  const bad = [];
+  ch.forEach(l=>{ const shape = String(l.material_shape||"").trim(), spec = String(l.material_spec||"").trim(), sk = shape.toLowerCase(), pk = spec.toLowerCase();
+    const where = [l.model, l.component || l.sub_assembly].filter(Boolean).join(" · ") || "this line";
+    if(shape && !BOM_MC.sh.has(sk)){ bad.push("• "+where+": shape “"+shape+"” is not in Setup › Raw material › Material shapes"); return; }
+    const fam = BOM_MC.sh.get(sk) || ""; const svc = ["SERV","ATTR"].includes(fam);
+    if(spec && !BOM_MC.sp.some(x=>x.n===pk && (!x.s || x.s===sk))) bad.push("• "+where+": spec “"+spec+"” is not in Setup › Raw material › Material specs"+(shape?" under "+shape:""));
+    else if(shape && !spec && !svc && BOM_MC.sp.some(x=>x.s===sk)) bad.push("• "+where+": choose the spec — "+shape+" has specs in the master"); });
+  return bad.length ? "Not saved — the BOM takes shape and spec only from the masters:\n"+bad.slice(0,15).join("\n")+(bad.length>15?"\n… and "+(bad.length-15)+" more":"")+"\n\nAdd a missing one in Setup › Raw material first (or raise a master request), then come back." : "";
+}
 async function masterUsage(tableKey, rs){
   const u = MASTER_USES[tableKey]; if(!u || !rs || !rs.length) return "";
   const lines = [];
@@ -3552,6 +3568,10 @@ let SA_NAMES_LAST = [];
 const saNamesTxt = ()=> (SA_NAMES_LAST.length ? SA_NAMES_LAST : ["a Super Admin"]).join(" or ");
 // 2026-11-06T09:30: one line for a prompt — which code and who gives it
 const delCodeFrom = ()=> "\n\n(A Deletion code comes from a Super Admin: "+saNamesTxt()+" — Admin → Deletion Codes.)";
+// 2026-12-01T03:00:00Z: an approval goes to the post that owns it; the Super Admins only when that post has no holder.
+// (Super Admins can still approve anything from the screen — they just don't get a card / bell for it.)
+function apprOwnersElseSA(names, supers){ const n = Array.from(new Set((names||[]).filter(Boolean))); return n.length ? n : Array.from(new Set((supers||[]).filter(Boolean))); }
+function mdOrSA(supers){ return apprOwnersElseSA(postHolders(apprPostKeyOf("md")||"managing_director"), supers); }
 async function superAdminNames(){
   try{ const w = await permWho(); const n = w.users.filter(x=>x.role==="super_admin" && x.is_active!==false).map(x=>x.employee_name||x.username).filter(Boolean); if(n.length) SA_NAMES_LAST = [...new Set(n)]; return n.length ? [...new Set(n)] : [POST_VACANT_CONTACT]; }
   catch(e){ return [POST_VACANT_CONTACT]; }
@@ -4042,6 +4062,7 @@ function MenuTabs({ user, active, onChange, onRefresh }) {
         ...(isSuperAdmin?[{key:"activity_report",label:"Activity & Risk Report"}]:[]),   // 224
         ...(isSuperAdmin?[{key:"delete_activity_report",label:"Delete Activity Report"}]:[]),
         ...(isSuperAdmin?[{key:"save_fails",label:"Save Failures"}]:[]),   // 2026-11-13T06:00
+        ...(isSuperAdmin?[{key:"integrity_log",label:"Integrity Log"}]:[]),   // 2026-12-01T03:00:00Z
       ]},
       { label:"Data", tabs:[
         {key:"data_backup",label:"Data Backup"},
@@ -4171,6 +4192,132 @@ function MenuTabs({ user, active, onChange, onRefresh }) {
 }
 
 /* ---- BOM ENTRY FORM (Access main/sub form style) ---- */
+// 2026-11-30T10:00:00Z: "Check available BOMs" — a side panel on the BOM Entry Form. Item → Size → Model stays as it was;
+// the panel finds BOMs by Category (Setup › Models › Category), Item, Series, Model (wildcards), size range, BOM status and health,
+// as a list or a series × size grid. "Open ▸" fills Item, Size and Model on the form.
+const BF_CAST_UNIT = { BCE:"nos", BCP:"kg", BCS:"kg" };   // MD 30-11-2026: BCE castings estimated in Nos, BCP / BCS in Kg (all bought in Nos)
+function bfInr(n){ return "₹ "+(Math.round(Number(n)||0)).toLocaleString("en-IN"); }
+function bfSeries(m){ const x = String(m||"").trim().match(/^[A-Za-z]+/); return x ? x[0].toUpperCase() : "—"; }
+function bfWild(p){ p = String(p||"").trim(); if(!p) return null;
+  const re = p.replace(/[.+^${}()|[\]\\]/g,"\\$&").replace(/\*/g,".*").replace(/\?/g,".");
+  try{ return new RegExp("^"+re+(p.includes("*")?"":".*")+"$","i"); }catch(e){ return null; } }
+function bfUnit(u){ const s = String(u||"").trim().toLowerCase().replace(/\.$/,""); return s==="no"||s==="nos"||s==="number"||s==="numbers" ? "nos" : s==="kgs"||s==="kg" ? "kg" : s; }
+async function bfLoad(){
+  const [models, lines, shapes, specs] = await Promise.all([
+    fetchAll("model_tbl","item,model,size,category,bom_status,construction,archived_at"),
+    fetchAll("bom","model,material_shape,material_spec,spec_grade,uom,rate,cost,sales_price"),
+    fetchAll("materials_shape","shape,qc_family"),
+    fetchAll("material_spec","material_spec") ]);
+  const fam = new Map((shapes||[]).map(s=>[String(s.shape||"").trim().toLowerCase(), s.qc_family||""]));
+  const specSet = new Set((specs||[]).map(s=>String(s.material_spec||"").trim()));
+  const byModel = new Map(); (lines||[]).forEach(l=>{ const k = String(l.model||"").trim(); if(!k) return; if(!byModel.has(k)) byModel.set(k,[]); byModel.get(k).push(l); });
+  const seen = new Set(); const out = [];
+  (models||[]).forEach(m=>{ const k = String(m.model||"").trim(); if(!k || m.archived_at || seen.has(k)) return; seen.add(k);
+    const L = byModel.get(k)||[]; const ser = bfSeries(k); const faults = [];
+    const castL = L.filter(l=>fam.get(String(l.material_shape||"").trim().toLowerCase())==="CAST");
+    const matL = L.filter(l=>!["SERV","ATTR"].includes(fam.get(String(l.material_shape||"").trim().toLowerCase())));   // 2026-12-01T03:00:00Z: services carry no spec
+    if(!L.length) faults.push({ t:"No BOM", red:true });
+    else {
+      if(L.some(l=>!(Number(l.rate)>0))) faults.push({ t:"Missing rate" });
+      const badSpec = matL.filter(l=>String(l.material_spec||"").trim() && !specSet.has(String(l.material_spec).trim())).length;
+      if(badSpec) faults.push({ t:"Spec not in master"+(badSpec>1?" ×"+badSpec:"") });
+      const blankSpec = matL.filter(l=>String(l.material_shape||"").trim() && !String(l.material_spec||"").trim()).length;   // 2026-12-01T03:00:00Z
+      if(blankSpec) faults.push({ t:"Spec blank"+(blankSpec>1?" ×"+blankSpec:""), red:true });
+      if(lgIsCast(m) && !castL.length) faults.push({ t:"No casting line", red:true });
+      const want = BF_CAST_UNIT[ser];
+      if(want && castL.some(l=>bfUnit(l.uom)!==want)) faults.push({ t:"Wrong unit — "+ser+" castings in "+(want==="nos"?"Nos":"Kg"), red:true });
+    }
+    out.push({ item:m.item||"", model:k, size:m.size||"", category:String(m.category||"").trim() || "(no category)", status:m.bom_status||"Dirty", series:ser,
+      lines:L.length, cost:L.reduce((a,l)=>a+(Number(l.cost)||0),0), price:L.reduce((a,l)=>a+(Number(l.sales_price)||0),0), faults, L });
+  });
+  return out;
+}
+function BomFinderDrawer({ onOpen, onClose }){
+  const [rows,setRows] = useState(null); const [err,setErr] = useState("");
+  const [cat,setCat] = useState([]); const [item,setItem] = useState([]);
+  const [series,setSeries] = useState(""); const [mq,setMq] = useState(""); const [from,setFrom] = useState(""); const [to,setTo] = useState("");
+  const [status,setStatus] = useState(""); const [health,setHealth] = useState(""); const [view,setView] = useState("list"); const [open,setOpen] = useState(null);
+  useEffect(()=>{ bfLoad().then(setRows).catch(e=>setErr(String(e&&e.message||e))); },[]);
+  useEffect(()=>{ const k = e=>{ if(e.key==="Escape") onClose(); }; window.addEventListener("keydown",k); return ()=>window.removeEventListener("keydown",k); },[]);
+  const tog = (arr,set,v)=> set(arr.includes(v) ? arr.filter(x=>x!==v) : [...arr,v]);
+  const all = rows||[];
+  const cats = Array.from(new Set(all.map(r=>r.category))).sort();
+  const inCat = all.filter(r=>!cat.length || cat.includes(r.category));
+  const items = Array.from(new Set(inCat.map(r=>r.item).filter(Boolean))).sort();
+  const scope = inCat.filter(r=>!item.length || item.includes(r.item));
+  const seriesList = Array.from(new Set(scope.map(r=>r.series))).sort();
+  const sizes = Array.from(new Set(all.map(r=>r.size).filter(Boolean))).sort(naturalCompare);
+  const si = s=> sizes.indexOf(s);
+  const re = bfWild(mq);
+  const R = scope.filter(r=>(!series || r.series===series) && (!re || re.test(r.model)) && (!from || si(r.size)>=si(from)) && (!to || si(r.size)<=si(to))
+    && (!status || r.status===status) && (!health || (health==="ok" ? !r.faults.length : r.faults.length))).sort((a,b)=>a.series.localeCompare(b.series) || naturalCompare(a.size,b.size) || a.model.localeCompare(b.model));
+  const nBad = R.filter(r=>r.faults.length).length;
+  const chip = (on,label,click,key)=> h("button",{key,onClick:click,style:{border:"1px solid "+(on?"#0f5a3d":colors.border),background:on?"#0f5a3d":"#fff",color:on?"#fff":colors.text,borderRadius:16,padding:"5px 11px",fontSize:12.5,cursor:"pointer",minHeight:32}},label);
+  const lab = t=> h("div",{style:{fontSize:12,color:colors.muted,fontWeight:600,marginBottom:3}},t);
+  const sel = (v,set,opts,first)=> h("select",{value:v,onChange:e=>set(e.target.value),style:{...inputStyle,minHeight:36}}, h("option",{value:""},first), opts.map(o=>h("option",{key:o,value:o},o)));
+  const tag = f=> h("span",{key:f.t,style:{display:"inline-block",fontSize:11.5,fontWeight:700,borderRadius:10,padding:"2px 8px",margin:"1px 3px 1px 0",whiteSpace:"nowrap",background:f.red?"#fde6e4":"#fff1d0",color:f.red?"#a3312a":"#8a5a00"}},f.t);
+  const stCol = s=> s==="Clean"?"#0f6e56":s==="Cleaning Up"?"#a9720a":"#c0392b";
+  const td = (c,st)=> h("td",{style:{padding:"7px 9px",borderBottom:"1px solid "+colors.border,verticalAlign:"top",...(st||{})}},c);
+  const th = t=> h("th",{style:{padding:"7px 9px",textAlign:"left",fontSize:12,color:colors.muted,background:"#faf8f2",position:"sticky",top:0,borderBottom:"1px solid "+colors.border}},t);
+  const clear = ()=>{ setCat([]); setItem([]); setSeries(""); setMq(""); setFrom(""); setTo(""); setStatus(""); setHealth(""); setOpen(null); };
+  const list = ()=> R.length ? h("div",{style:{maxHeight:"calc(100vh - 360px)",minHeight:240,overflow:"auto"}},
+    h("table",{style:{borderCollapse:"collapse",width:"100%",fontSize:13}},
+      h("thead",null,h("tr",null,th("Model"),th("Item"),th("Category"),th("Size"),th("Lines"),th("BOM cost"),th("Sales price"),th("BOM status"),th("Health"),th(""))),
+      h("tbody",null, R.map(r=>[
+        h("tr",{key:r.model,"data-testid":"bf-row",onClick:()=>setOpen(open===r.model?null:r.model),style:{cursor:"pointer"}},
+          td(h("b",null,r.model)), td(r.item), td(r.category), td(r.size,{whiteSpace:"nowrap"}), td(r.lines,{textAlign:"right"}),
+          td(bfInr(r.cost),{textAlign:"right",whiteSpace:"nowrap"}), td(r.price?bfInr(r.price):"—",{textAlign:"right",whiteSpace:"nowrap"}),
+          td(h("span",{style:{color:stCol(r.status),fontWeight:700,fontSize:12}},r.status)),
+          td(r.faults.length ? r.faults.map(tag) : h("span",{style:{fontSize:11.5,fontWeight:700,borderRadius:10,padding:"2px 8px",background:"#e3f1ea",color:"#0f7a5c"}},"OK")),
+          td(h("button",{"data-testid":"bf-open",onClick:e=>{ e.stopPropagation(); onOpen(r); },style:{border:"1px solid #0f5a3d",color:"#0f5a3d",background:"transparent",borderRadius:6,fontSize:12.5,padding:"5px 10px",cursor:"pointer",whiteSpace:"nowrap"}},"Open ▸"))),
+        open===r.model ? h("tr",{key:r.model+"_l"}, h("td",{colSpan:10,style:{background:"#fbfaf6",padding:"6px 12px 10px",borderBottom:"1px solid "+colors.border}},
+          r.L.length ? h("table",{style:{borderCollapse:"collapse",width:"100%",fontSize:12}},
+            h("thead",null,h("tr",null,["Shape","Spec","Grade","Unit","Rate","Cost"].map(t=>h("th",{key:t,style:{textAlign:"left",padding:"3px 6px",color:colors.muted}},t)))),
+            h("tbody",null,r.L.map((l,i)=>h("tr",{key:i},[l.material_shape,l.material_spec,l.spec_grade,l.uom,l.rate,l.cost].map((c,j)=>h("td",{key:j,style:{padding:"3px 6px",borderTop:"1px solid #eee"}},c==null||c===""?"—":String(c)))))))
+          : h("div",{style:{fontSize:12,color:"#a3312a"}},"No BOM lines for this model yet."))) : null ])))
+  ) : h("div",{style:{padding:28,textAlign:"center",color:colors.muted}},"No BOM matches. Loosen a filter, or clear them.");
+  const grid = ()=>{ const ser = Array.from(new Set(R.map(r=>r.series))).sort(); const cols = sizes.filter(s=>(!from||si(s)>=si(from))&&(!to||si(s)<=si(to))&&R.some(r=>r.size===s));
+    return ser.length ? h("div",{style:{overflow:"auto",maxHeight:"calc(100vh - 360px)"}},
+      h("table",{style:{borderCollapse:"collapse",fontSize:12.5,minWidth:600}},
+        h("thead",null,h("tr",null, th("Series"), cols.map(s=>h("th",{key:s,style:{padding:"6px 4px",fontSize:12,color:colors.muted,background:"#faf8f2",position:"sticky",top:0,borderLeft:"1px solid "+colors.border,whiteSpace:"nowrap"}},s)))),
+        h("tbody",null, ser.map(s=>h("tr",{key:s}, td(h("span",null,h("b",null,s)," ",h("span",{style:{color:colors.muted,fontSize:11.5}},Array.from(new Set(R.filter(r=>r.series===s).map(r=>r.item))).join(", "))),{whiteSpace:"nowrap"}),
+          cols.map(z=>{ const hit = R.filter(r=>r.series===s && r.size===z);
+            if(!hit.length) return h("td",{key:z,style:{textAlign:"center",color:colors.muted,borderLeft:"1px solid "+colors.border,borderBottom:"1px solid "+colors.border}},"·");
+            const red = hit.some(r=>r.faults.some(f=>f.red)), bad = hit.some(r=>r.faults.length);
+            return h("td",{key:z,style:{textAlign:"center",padding:3,borderLeft:"1px solid "+colors.border,borderBottom:"1px solid "+colors.border}},
+              h("span",{"data-testid":"bf-cell",title:hit.map(r=>r.model+(r.faults.length?" — "+r.faults.map(f=>f.t).join(", "):"")).join("\n"),onClick:()=>{ setSeries(s); setFrom(z); setTo(z); setView("list"); },
+                style:{display:"block",borderRadius:5,padding:"4px 6px",fontWeight:700,cursor:"pointer",background:red?"#fde6e4":bad?"#fff1d0":"#e3f1ea",color:red?"#a3312a":bad?"#8a5a00":"#0f7a5c"}},(red?"✕":bad?"⚠":"✓")+hit.length)); }))))))
+      : h("div",{style:{padding:28,textAlign:"center",color:colors.muted}},"No series match."); };
+  return h(React.Fragment,null,
+    h("div",{onClick:onClose,style:{position:"fixed",inset:0,background:"rgba(0,0,0,.35)",zIndex:3000}}),
+    h("aside",{"data-testid":"bom-finder",style:{position:"fixed",top:0,right:0,bottom:0,width:"min(1040px,100vw)",background:"#f4f2ea",zIndex:3001,boxShadow:"-8px 0 30px rgba(0,0,0,.25)",display:"flex",flexDirection:"column"}},
+      h("div",{style:{display:"flex",alignItems:"center",gap:10,flexWrap:"wrap",padding:"12px 16px",background:"#fff",borderBottom:"1px solid "+colors.border}},
+        h("b",{style:{fontSize:16}},"Check available BOMs"),
+        h("span",{style:{fontSize:12,color:colors.muted,marginRight:"auto"}},"every model in Setup › Models with its BOM · Open ▸ fills Item, Size and Model on the form"),
+        h("button",{onClick:onClose,style:btnSecondary},"✕ Close")),
+      h("div",{style:{overflow:"auto",padding:"12px 16px 20px",flex:1}},
+        err ? h("div",{style:{color:colors.danger}},"Could not load: "+err) : !rows ? h("div",{style:{color:colors.muted,padding:20}},"Loading models and BOMs…") : h(React.Fragment,null,
+        h("div",{style:{background:"#fff",border:"1px solid "+colors.border,borderRadius:10,padding:"10px 14px",display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(170px,1fr))",gap:"10px 14px"}},
+          h("div",{style:{gridColumn:"1/-1"}}, lab("Category"), h("div",{style:{display:"flex",flexWrap:"wrap",gap:5}}, cats.map(c=>chip(cat.includes(c),c,()=>{ tog(cat,setCat,c); setItem([]); setSeries(""); },c)))),
+          h("div",{style:{gridColumn:"1/-1"}}, lab("Item"), h("div",{style:{display:"flex",flexWrap:"wrap",gap:5}}, items.map(c=>chip(item.includes(c),c,()=>{ tog(item,setItem,c); setSeries(""); },c)))),
+          h("div",null, lab("Series"), sel(series,setSeries,seriesList,"All ("+seriesList.length+")")),
+          h("div",null, lab("Model"), h("input",{"data-testid":"bf-model",value:mq,onChange:e=>setMq(e.target.value),placeholder:"e.g. BC*-150*  or  Y?E*",style:{...inputStyle,minHeight:36}}),
+            h("div",{style:{fontSize:11,color:colors.muted,marginTop:2}},"* = anything · ? = one letter")),
+          h("div",null, lab("Size from"), sel(from,setFrom,sizes,"Any")),
+          h("div",null, lab("Size to"), sel(to,setTo,sizes,"Any")),
+          h("div",null, lab("BOM status"), sel(status,setStatus,["Dirty","Cleaning Up","Clean"],"All")),
+          h("div",null, lab("BOM health"), h("select",{value:health,onChange:e=>setHealth(e.target.value),style:{...inputStyle,minHeight:36}}, h("option",{value:""},"All"), h("option",{value:"ok"},"Healthy only"), h("option",{value:"bad"},"With faults only")))),
+        h("div",{style:{display:"flex",flexWrap:"wrap",gap:8,alignItems:"center",margin:"12px 0 8px"}},
+          h("b",{"data-testid":"bf-count",style:{marginRight:"auto"}}, R.length+" models · "+Array.from(new Set(R.map(r=>r.series))).length+" series · "+nBad+" with faults"),
+          h("button",{onClick:clear,style:btnSecondary},"Clear filters"),
+          h("div",{style:{display:"inline-flex",border:"1px solid "+colors.border,borderRadius:8,overflow:"hidden"}},
+            ["list","grid"].map(v=>h("button",{key:v,onClick:()=>setView(v),style:{border:0,padding:"8px 14px",cursor:"pointer",background:view===v?"#0f5a3d":"#fff",color:view===v?"#fff":colors.text}},v==="list"?"List":"Size grid")))),
+        h("div",{style:{background:"#fff",border:"1px solid "+colors.border,borderRadius:10,overflow:"hidden"}}, view==="list" ? list() : grid()),
+        view==="grid" ? h("div",{style:{fontSize:12,color:colors.muted,marginTop:8}},"✓ BOM healthy · ⚠ BOM has faults · ✕ no BOM / no casting line / wrong unit · “·” no model in that size. The number is how many models. Click a cell to list them.") : null,
+        h("div",{style:{fontSize:11.5,color:colors.muted,marginTop:10}},"Category comes from Setup › Models (the model's Category). A model with none shows as “(no category)”. Casting units: BCE in Nos, BCP / BCS in Kg (all castings bought in Nos)."))))
+  );
+}
+
 function BomEntryForm({ onGoToTab, user }) {
   const canEditBom = user?.role==="admin" || user?.role==="super_admin";
   const isSuperAdminBom = user?.role==="super_admin";
@@ -4245,6 +4392,7 @@ function BomEntryForm({ onGoToTab, user }) {
   const [modelCatalog, setModelCatalog] = useState([]); // [{item,size,model}] from model_tbl — powers the Item→Size→Model cascade
   const [itemFilter, setItemFilter] = useState("");
   const [sizeFilter, setSizeFilter] = useState("");
+  const [bfOpen, setBfOpen] = useState(false);   // 2026-11-30T10:00:00Z: Check available BOMs
   const [modelInput, setModelInput] = useState("");
   const [subRows, setSubRows] = useState([]);
   const [loadingSub, setLoadingSub] = useState(false);
@@ -4879,11 +5027,17 @@ function BomEntryForm({ onGoToTab, user }) {
     h("div",{style:{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:16}},
       h("h2",{style:{margin:0,fontSize:18,fontWeight:700}},"BOM Entry Form"),
       h("div",{style:{display:"flex",gap:8}},
+        h("button",{"data-testid":"bf-btn",onClick:()=>setBfOpen(true),style:{...btnPrimary,fontWeight:600}},"🔍 Check available BOMs"),
         isSuperAdminBom && h("button",{onClick:()=>setShowBulkRule(true),style:{...btnSecondary,background:"#5c2d91",color:"#fff",border:"none",fontWeight:600}},"Bulk Rule"),
         (itemFilter||modelInput.trim())&&h("button",{onClick:closeBomEntryForm,style:btnSecondary},"Close")
       )
     ),
 
+    bfOpen ? h(BomFinderDrawer,{ onClose:()=>setBfOpen(false), onOpen:(r)=>{
+      if(r.model.trim()!==modelInput.trim() && !confirmLeaveIfDirty()) return;
+      setUnsavedGuard(false); setEditingRowId(null); setEditRowDraft({}); setEditAllMode(false); setEditAllDrafts({});
+      setItemFilter(r.item); setSizeFilter(r.size); setModelInput(r.model); setMsg(""); setModelNotFoundPrompt(false); loadSubForm(r.model);
+      setBfOpen(false); appToast("✓ "+r.model+" opened"+(r.faults.length?" — "+r.faults.map(f=>f.t).join(", "):"")); } }) : null,
     // Main form — Item → Size → Model cascade
     h("div",{style:{padding:16,background:colors.panel,border:"1px solid "+colors.border,borderRadius:8,marginBottom:16,maxWidth:900}},
       h("div",{style:{display:"flex",gap:10,flexWrap:"wrap"}},
@@ -6601,6 +6755,7 @@ function MasterEditor({ tableKey, user }) {
     });
     if(tableKey==="material_rates"){ payload.created_at = new Date().toISOString(); payload.created_by = user?.username||"unknown"; }
     if(tableKey==="doc_category_tbl"){ const { data:allC } = await sb.from("doc_category_tbl").select("id,value,number_prefix"); const e2 = docCatPrefixFix(payload, allC||[], editingId); if(e2){ alert(e2); return; } }   // 2026-11-08: every category keeps its own prefix
+    if(tableKey==="bom"){ const was = rows.find(r=>r.id===editingId) || {}; if(String(was.material_shape||"")!==String(payload.material_shape||"") || String(was.material_spec||"")!==String(payload.material_spec||"")){ const e3 = await bomMasterErr([payload]); if(e3){ alert(e3); return; } } }   // 2026-12-01T03:00:00Z
     const { error:err } = await sb.from(tableKey).update(payload).eq("id",editingId);
     if(err) { alert("Save failed: "+err.message); return; }
     setEditingId(null); setEditDraft({}); load();
@@ -6623,7 +6778,7 @@ function MasterEditor({ tableKey, user }) {
 
   const requestDelete = async(ids)=>{
     const use = await masterUsage(tableKey, rows.filter(r=>ids.includes(r.id)));   // 2026-10-30T08:00:00Z
-    if(use && !confirm(use+"\n\nDelete anyway?")) return;
+    if(use){ alert("Can't delete — this is "+use.replace(/^Still in use:/,"still in use:")+"\n\nChange those lines to another value first, or rename this one instead (renaming a shape, spec or grade carries through to every line that uses it)."); return; }   // 2026-12-01T03:00:00Z: no more "Delete anyway"
     if(isSuperAdmin || modFree()){ performDelete(ids); return; }
     const needsCode = ids.filter(id=>!freshIds.has(id));
     const free = ids.filter(id=>freshIds.has(id));
@@ -6708,6 +6863,7 @@ function MasterEditor({ tableKey, user }) {
       payload.spec_grade = ((addDraft.material_spec||"")+" "+(addDraft.material_grade||"")).trim(); // locked/auto — never trust a typed value
     }
     if(tableKey==="doc_category_tbl"){ const { data:allC } = await sb.from("doc_category_tbl").select("id,value,number_prefix"); const e2 = docCatPrefixFix(payload, allC||[], null); if(e2){ alert(e2); return; } }   // 2026-11-08
+    if(tableKey==="bom"){ const e3 = await bomMasterErr([payload]); if(e3){ alert(e3); return; } }   // 2026-12-01T03:00:00Z
     const { data, error:err } = await sb.from(tableKey).insert(payload).select().single();
     if(err) { alert("Add failed: "+err.message); return; }
     if(data && data.id!==undefined) setFreshIds(prev=>new Set(prev).add(data.id));
@@ -6903,6 +7059,8 @@ function MasterEditor({ tableKey, user }) {
       const all = (allC||[]).map(x=>({ ...x, ...(genericEditAllDrafts[x.id] ? { value:genericEditAllDrafts[x.id].value, number_prefix:genericEditAllDrafts[x.id].number_prefix } : {}) }));
       for(const x of all){ const pl = { value:x.value, number_prefix:x.number_prefix }; const e2 = docCatPrefixFix(pl, all, x.id); if(e2){ alert(e2+"\n\nNothing was saved."); return; } x.number_prefix = pl.number_prefix; pfxFill[x.id] = pl.number_prefix; }
     }
+    if(tableKey==="bom"){ const chg = sortedFilteredRows.map(r=>{ const d = genericEditAllDrafts[r.id]; return d && (String(d.material_shape||"")!==String(r.material_shape||"") || String(d.material_spec||"")!==String(r.material_spec||"")) ? d : null; }).filter(Boolean);
+      const e3 = await bomMasterErr(chg); if(e3){ alert(e3); return; } }   // 2026-12-01T03:00:00Z
     if(!confirm("Save changes to all "+sortedFilteredRows.length+" line(s)?")) return;
     setGenericSavingAll(true);
     try{
@@ -6951,7 +7109,7 @@ function MasterEditor({ tableKey, user }) {
     }
     if(cascadeDef && !isFree){
       const opts = cascadeOptions[col]||[];
-      return h(MasterCascadeSelect,{value:value||"",onChange,options:opts,placeholder:"Select "+col.replace(/_/g," ")+"…",style:{...inputStyle,padding:"5px 7px",fontSize:12},canAdd:isAdmin || (tableKey==="employee_tbl" && col==="designation"),onAddNew:(v)=>addCascadeValue(col,cascadeDef,v)});   // 243
+      return h(MasterCascadeSelect,{value:value||"",onChange,options:opts,placeholder:"Select "+col.replace(/_/g," ")+"…",style:{...inputStyle,padding:"5px 7px",fontSize:12},canAdd:(isAdmin && tableKey!=="bom") || (tableKey==="employee_tbl" && col==="designation"),onAddNew:(v)=>addCascadeValue(col,cascadeDef,v)});   // 243
     }
     const isNumeric = NUMERIC_COLS.has(col);
     return h("input",{type:isNumeric?"number":"text",value:value??"",onChange:e=>onChange(e.target.value),style:{...inputStyle,padding:"5px 7px",fontSize:12}});
@@ -17160,6 +17318,7 @@ function ContractStatusBanner({ contractInfo, quoteHeaderRow, user, onChanged, o
       h(ProdBomApproveChip,{contractInfo,user}),   // 138 Build A
       h(PackChip,{contractInfo,user}),   // 2026-11-10T16:00: packing for the whole contract
       h(PbChip,{contractInfo,user}),   // 2026-11-10T17:00: the Purchase BOM and the four material %
+      h(TradeChip,{contractInfo,user}),   // 2026-11-30T07:00:00Z: trade a Sl No (Purchase Manager proposes, MD concurs)
       h("div",{style:{display:"flex",alignItems:"center",gap:5,marginLeft:"auto"}},
         h(SoAmendChip,{contractInfo,user,onChanged}),   // 2026-10-31T16:00:00Z: the amendment gateway
         h(SoCancelChip,{contractInfo,user,onChanged}),   // 2026-10-31T10:00:00Z: the cancellation gateway
@@ -38011,6 +38170,14 @@ function FaqScreen(){
 // Manually maintained — a new entry is added here each time a new Index.html
 // is shipped, alongside the corresponding User Manual update. Super Admin only.
 const VERSION_HISTORY = [
+  { date:"1 Dec 2026", summary:"Built on 2026-12-01T08:00:00Z, on top of 2026-12-01T06:00:00Z. NEEDS SQL (both companies): structure_check_order_2026-12-01.sql. ORDERS BY STAGE: \ud83d\udcdd order note right on every row, under the contract number (type or \ud83c\udfa4 speak; the last note shows there as a badge, hover for earlier ones) \u2014 the same note shows at the top of Insights. INSIGHTS: \ud83e\ude7a Check this order (head of the stage\u2019s department or a Super Admin) runs the night check\u2019s rules for that contract now, fixes what is safe (Integrity Log, Put back) and lists what needs a person; \u201cWhy it is here\u201d line for every stage; Done / Pending / Unassigned now count only this stage\u2019s steps \u2014 other open cards on the order sit in a collapsed \u201cOther open cards\u201d section; In stage now has a date for stages the app works out itself (from the order\u2019s own data)." },
+  { date:"1 Dec 2026", summary:"Built on 2026-12-01T06:00:00Z, on top of 2026-12-01T03:00:00Z. NEEDS SQL (both companies): structure_insights_2026-12-01.sql. ORDERS BY STAGE (Order Status \u203a Reports): new columns In stage (days / allowed), Done, Pending with, Unassigned (they replace the empty \u201cNext step with\u201d), and \ud83d\udca1 Insights on every row \u2014 a pop-up with \u2713 Done \u00b7 \u21c4 With the client \u00b7 \u23f3 Pending \u2014 with whom \u00b7 \u26a0 Unassigned for every stage (OA steps, documents, W/O, Production BOM, Purchase BOM, PR, materials by form, lots: DC, QC, Accounts, despatch, payment, hold, and every other open card on the order). Assign / Reassign on each line (head of that department or a Super Admin): it changes the one place the owner is kept (document owner, purchase owner, or the card); a reassign rings a bell to the person who had it. A note on each line, typed or \ud83c\udfa4 spoken (English / Tamil), widens when you click into it; the last note shows as a badge (hover for earlier ones) and goes on the card\u2019s history. Done \u21a9 returns to the same stage and row. DOCUMENT CARDS: the card\u2019s Complete button is now \u201c\ud83d\udce4 Log the revision sent\u201d (and no Send for approval) \u2014 it logs the revision Out and the card closes by itself." },
+  { date:"1 Dec 2026", summary:"Built on 2026-12-01T03:00:00Z, on top of 2026-11-30T10:00:00Z. NEEDS SQL (both companies, after structure_integrity_v1_2026-12-01.sql): structure_masters_owners_2026-12-01.sql. MASTERS CAN'T DRIFT: renaming a shape, spec or grade carries through to every line that uses it (BOM, quote/contract BOM, rates, PO, GRN, stock, tags, QC) — logged in the Integrity Log; a material rate is never changed in value. A shape, spec or grade still in use can't be deleted (no more \u201cDelete anyway\u201d, for every master). Setup \u203a BOM takes shape and spec only from the masters (spec must belong to the shape; a material line needs its spec) and no longer creates new masters. BOM FINDER: new red fault \u201cSpec blank\u201d; service / attribute lines no longer counted in spec faults. APPROVALS TO THE OWNING POST: Purchase BOM and Purchase-to-approve cards go to the Managing Director post only (Super Admins only if the post has no holder); same for the overdue-chase escalation, material rate line requests and vendor approval removal. In the Approvals list a Super Admin sees them under \u201con others\u2019 behalf\u201d and can still approve. INTEGRITY LOG: Admin \u203a Logs \u203a Integrity Log (Super Admins) — what the midnight check and the database rules fixed, flagged or carried through, \u201cPut back\u201d on any fix, and \u201cRun the check now\u201d." },
+  { date:"30 Nov 2026", summary:"Built on 2026-11-30T10:00:00Z, on top of 2026-11-30T09:00:00Z. No SQL. BOM Entry Form: new green button “🔍 Check available BOMs” beside Bulk Rule opens a panel at the side (Item → Size → Model stays as it was). Filters: Category (the model's Category in Setup › Models), Item, Series (the letters before the first dash, e.g. BCE), Model with wildcards (* any, ? one letter), Size from / to, BOM status (Dirty / Cleaning Up / Clean) and BOM health. List view: model, item, category, size, lines, BOM cost, sales price, status and faults (No BOM, Missing rate, Spec not in master, No casting line for a cast model, Wrong unit — BCE castings must be Nos, BCP / BCS Kg); click a row for its lines; “Open ▸” fills Item, Size and Model on the form and loads the BOM. Size grid view: series × sizes, ✓ healthy, ⚠ faults, ✕ serious fault or no BOM, · no model; click a cell to list those models." },
+  { date:"30 Nov 2026", summary:"Built on 2026-11-30T09:00:00Z, on top of 2026-11-30T08:00:00Z. No new SQL. PO COMPLETENESS: a half-made PO still saves, but nothing after Save works until every line has its shape / spec / grade / unit (Send for approval, approval, the PDF, the GRN) — old and imported POs are no longer exempt (their PDF waits too; Amend PO… makes them app POs to fill). ONE PO PER SET OF ITEMS: saving a PO whose items (same PR line, same shape + spec + grade, or the same description) are already on another unfinished (Draft) PO of the same contract — or, with no contract, the same Purchased for — is refused, and the half-made PO is offered: Open it and complete it; the Purchase Manager post can Take it over (its owner gets a bell); its owner or the Purchase Manager can Cancel it with a reason (another vendor, vendor backed out) and then save the new one. Items already on a live PO (approved / sent / part received) can be ordered again only with a reason, which the Purchase Manager sees when approving (lines from the PR are also held to the PR balance, as before). Same rule for POs and Service POs, for contract, stock and other POs. CONTRACT POs: lines come only from the PR, “+ Items from the contract's BOM” or “+ Traded Sl No” — “+ Item” is gone there (an item not on the BOM: the Technical Head post amends the Production BOM first). Purchase Register: ⚠ Incomplete · n lines under the stage, and a ⚠ Incomplete lines filter." },
+  { date:"30 Nov 2026", summary:"Built on 2026-11-30T08:00:00Z, on top of 2026-11-30T07:00:00Z. No new SQL (one-time, Flometriq: mark_trading_orders_flometriq_2026-11-30.sql — run it after deploying). TRADE A SL No, the MD's rules: a traded Sl No KEEPS its normal route card — the vendor's stages are marked on it, lightly (nothing waits on it); no TRADE card is made any more. Its material stays out of our Procurement Gantt, PR and POs (the vendor buys it — tracked, not stocked). NEW status “MD decided — Purchase to fill”: a Sl No the MD has decided to trade can be filled (proposed vendors, price, delivery) and sent for concurrence at any stage, even after the Production BOM is approved or with a route card made; the 🔁 chip shows “to fill”. Proposals not decided by the MD still have to come before the Production BOM is approved. Back to manufacturing leaves the route card alone." },
+  { date:"30 Nov 2026", summary:"Built on 2026-11-30T07:00:00Z, on top of 2026-11-30T04:30:00Z. NEEDS SQL (BOTH companies): structure_trade_slno_2026-11-30.sql. TRADE A SL No: estimation and the Production BOM stay as they are. Before a contract's Production BOM is approved, the Purchase Manager post can propose (🔁 chip on the Order Acceptance) that a Sl No is bought complete: proposed vendor(s) (a multi-pick of vendors — can change at PO), vendor quote, vendor price for the whole Sl No, freight / inspection, delivery, why. Beside it: the Sl No value on the customer PO vs the vendor landed value and the margin; under 35% it shows red to the MD (a warning only), with our own BOM estimate for reference. The MD post (or a Super Admin) concurs or not — the proposal is in Approvals › Purchase and the 🔁 chip. Concurred: the Sl No gets its TRADE route card and leaves the Production BOM's purchase side (Purchase BOM, Procurement Gantt, Buy-as check). Its PO line is added with “+ Traded Sl No” on a PO for that contract; sending for approval, approving and the PDF check the Sl No PO value (with other POs) against the MD's concurrence, and a vendor that is not one of the proposed vendors needs a reason (recorded, the MD is told). An all-traded PO does not wait for the Purchase BOM / PR (the MD's concurrence is the approval). Until a vendor PO for it is released, the Purchase Manager or the MD can send a traded Sl No back to manufacturing (its TRADE route card goes if not marked; if the Production BOM was approved meanwhile, it goes back to the Technical Head for re-approval)." },
+  { date:"30 Nov 2026", summary:"Built on 2026-11-30T04:30:00Z, on top of 2026-11-30T04:00:00Z. No new SQL (one-time: fix_thinner_litres_flometriq_2026-11-30.sql also closes the cards left open). FIX: closing a master request (and the daily PO-lines card and the Stores earmark cards) wrote a done_at column that task_tbl does not have, so the update failed and the cards stayed open. They now close the way every other card does (moved by / moved at / what)." },
   { date:"30 Nov 2026", summary:"Built on 2026-11-30T04:00:00Z, on top of 2026-11-29T16:00:00Z. NEEDS SQL (BOTH companies): structure_master_requests_2026-11-30.sql. MASTER REQUESTS EVERYWHERE: one 🧾 Request master modal for the whole app — on PO lines (shape, spec, grade and now unit: “+ request …” in the drop-down), GRN lines (shape / spec / grade, unit, tagging basis), every master pick box that refuses a value not in the list (quote BOM spec / grade / unit, bulk edit, manual BOM line, calculator, PO vendor, customer, ledgers), the Master Select boxes, locked “+ Add new” lists (designation, department) and Stores › add material. The request goes by post: technical masters (shape, spec, grade, unit, tagging basis, model, item, sub-assembly, description, material) to the Technical Head, vendor to the Purchase Manager, customer to the Sales Head, ledger / HSN to Accounts, department / designation / status to HR. One list on their board (🧾 Master requests, was Purchase master requests), due in 1 working day (the Technical Head's stop after that stays as before). After sending, the button stays off with the message who has it, until the line changes again; the sent box offers a WhatsApp note to each post holder. Done: the waiting PO / GRN line fills itself and the requester is told. DESCRIPTION vs SPEC: thread size, NB, schedule, mm and stud length in the description must agree with the spec — a PO line that differs cannot be saved (no override), a GRN line cannot be saved, and the daily PO-lines card lists old open lines that differ. UNIT: mandatory on PO lines (no more silent Nos — the drop-down shows Unit * until picked) and on GRN lines. GRN: Heat No and MTC No are a pair — with MTC awaited ticked the Heat No may wait; entering the MTC No makes the Heat No mandatory; if a Heat No was keyed in at the GRN it is hidden and Stores types it again from the certificate — a mismatch refuses the MTC and tells the QC Manager post and the purchase owner. Editing a line keeps its tags; Save waits for the shape's tagging rule; a tag number already used elsewhere stops the save before anything is written. A GRN cannot be cleared (all three ways) while any line has no unit, no tag, no tagging basis on its shape, no MTC No / MTC awaited where the PO asks for a certificate, an MTC No without its Heat No, or a description that does not match the spec. A cleared GRN line still waiting for its MTC has a 🧪 Enter MTC button (same pair and heat check)." },
   { date:"29 Nov 2026", summary:"Built on 2026-11-29T16:00:00Z, on top of 2026-11-29T12:00:00Z. NEEDS SQL (BOTH companies): structure_payroll_build2_2026-11-29.sql. PAYROLL BUILD 2. ONE HR SCREEN (green): the menu's HR opens it; every old tile is a line in the side panel — People (Employee register NEW, Employee 360, Joining & welcome, Logins & app access = the old Employees screen), Organisation (Organisation chart, Roles & responsibilities, Hand over work), Set-up → Masters (Departments, Designations, CRM roles, Employee status, Reasons for transfer). EMPLOYEE REGISTER: everyone on one screen — designation, department, place, type, joined, rate, basic / HRA / special, PF, ESI, leave opening and balance, login, status; filters, total, Excel and PDF; orange 'not set' shows the gaps; ✎ Name renames a person everywhere, all the way back (login untouched; Name-change code for non-Super Admins). PAY RUN APPROVAL: HR sends to Accounts → Accounts checks (or sends back) → the Finance Director post approves and locks; Super Admins can approve at any step. PAYROLL: Payslip report (all payslips of a month in one PDF; Accounts with a Payslip code), Variance (month against month with the reason), Bank advice (Excel / PDF; held salaries left out), Salary journal (post the approved month into the books as one journal voucher, ledgers picked once). OFF-CYCLE RUNS with the same approval: Bonus (April–March, one % of the basic drawn for everyone, statutory minimum topped up, Announce), Arrears (back-dated revisions), Release of held salary, Full & final (salary to exit, leave at basic, gratuity, notice shortfall, recoveries; the relieving letter waits for it), Other one-off. Scheduled earnings (Super Admin; go into Other earnings when the month is prepared). Gratuity report. TDS & declarations (FY 2026-27 slabs, new / old regime, suggested monthly TDS put into the draft month). My desk → Apply: TDS declaration and Payroll query (HR answers in Leave & requests → Payroll queries); bills (OneDrive links) on the tour claim. Legacy attendance squares (Jan–Oct 2026 from the Excel) in their own colour, no badges." },
   { date:"29 Nov 2026", summary:"Built on 2026-11-29T12:00:00Z, on top of 2026-11-29T08:00:00Z. NEEDS SQL: structure_payroll_build_2026-11-29.sql (BOTH companies), then data_payroll_build_flometriq_2026-11-29.sql (Flometriq: 12 paid holidays 2026, leave balances 0 as on 01-11-2026, Ramesh task cards to Ramesh Subramaniam). PAYROLL BUILD: HR & Payroll panel regrouped (My desk, Attendance, Employees, Leave & requests, Payroll, Loans & advances, Statutory, TDS, Tour & expenses, Reports, KPI & appraisal, Set-up) with filters (month / quarter / year / from–to, employee, place, type, department); every report in Excel and PDF. HAND ATTENDANCE GRID (IN / OUT / hours, hours = OUT − IN − 30 min, down to the half hour) for workers and staff; staff with a login mark their own IN / OUT (first-login IN prompt, mandatory; OUT strip after 17:30; phone screen); staff without a login and all workers keyed by the checker (Factory Manager post / Production In-charge at Meppur; HR post / HR payroll or Accounts at Ramapuram). Next-day check against the security register is the checker's first task (3 skips, hourly, then stalled; Super Admin Override code). A day can be changed that day and the next working day only. Machines parked till 01-01-2027. PAY RULES: workers paid hours worked, weekly standard 48 h less 8 h per paid holiday / leave day, OT 1.5x above; LOP by the day; leave or absence on the working day before or after a paid holiday forfeits it; live for all from 01-12-2026 (November is practice). Permission (HOD approves, a HOD's own goes to HR; 2 h max, 2 a month). Management incentive (Super Admin): days x day rate, ESI yes, PF no. PT by place (Ramapuram GCC slabs; Meppur held till its slabs are entered). Holiday circular PDF; HR prompted 30 Dec, blocked 31 Dec. KPI & APPRAISAL in, clock starts 01-01-2027. PDF PREVIEW zoomable: zoom − / +, Fit width, Fit page, Full screen, New tab." },
@@ -47055,8 +47222,8 @@ async function pgFormsFromBom(contractNumber){
     sb.from("estimate_lines").select("*").eq("reference_number",contractNumber),
     sb.from("estimates").select("item_sl_no,order_qty").eq("reference_number",contractNumber)]);
   const oq = new Map((ests||[]).map(e=>[e.item_sl_no, Number(e.order_qty)||1]));
-  const m = new Map();
-  (lines||[]).forEach(l=>{ const f = String(l.material_shape||"").trim(); if(!f) return;
+  const m = new Map(); const TS = await tradeSlSet(contractNumber);   // 2026-11-30T07:00:00Z: traded Sl Nos are not planned from the BOM
+  (lines||[]).forEach(l=>{ if(TS.has(Number(l.item_sl_no))) return; const f = String(l.material_shape||"").trim(); if(!f) return;
     if(!m.has(f)) m.set(f,{ form:f, cert:"3.1", rfi:false, lines:[] });
     m.get(f).lines.push({ sheet:"Sl No "+l.item_sl_no, part:l.component||l.sub_assembly||"", desc:[l.material_spec,l.grade].filter(Boolean).join(" "), spec:l.material_spec||"", grade:l.grade||"", qty:Math.round((Number(l.qty_required)||0)*(oq.get(l.item_sl_no)||1)*1000)/1000, uom:l.uom||"", cert:"3.1", buy: l.buy && brBuyInfer(l.buy) ? bpText(bpNorm(l.buy)) : "" }); });   // 2026-11-26T16:00:00Z: + what is bought
   return [...m.values()];
@@ -47551,7 +47718,8 @@ async function pbSource(cn){
   const [{ data: ls }, { data: es }] = await Promise.all([
     sb.from("estimate_lines").select("item_sl_no,component,sub_assembly,material_shape,material_spec,grade,qty_required,uom,rate,is_direct_price,cost,sf,buy").eq("reference_number",String(cn)),
     sb.from("estimates").select("item_sl_no,order_qty").eq("reference_number",String(cn)) ]);
-  return { ls:ls||[], es:es||[] };
+  const TS = await tradeSlSet(cn);   // 2026-11-30T07:00:00Z: a Sl No concurred for trading is bought complete — not from its BOM
+  return { ls:(ls||[]).filter(l=>!TS.has(Number(l.item_sl_no))), es:(es||[]).filter(e=>!TS.has(Number(e.item_sl_no))) };
 }
 // build the lines from the Production BOM (keeps rates, choices and descriptions of an earlier version)
 async function pbBuild(cn, old){
@@ -48246,7 +48414,7 @@ async function prPoGate(po, lines){
     if(pr.status!=="released"){ const R = await prReleasers();
       return prqLabel(pr)+" of "+cn+" is waiting for release by the Stores In Charge or the Purchase Manager ("+mrvNames(R.all)+") — Purchase › Procurement › Purchase Requisitions."; }
     const used = await prOnPo(cn, pr, po.po_no); const add = new Map(); const bad = [];
-    (lines||[]).filter(l=>l.line_kind!=="charge" && l.line_kind!=="service").forEach(l=>{
+    (lines||[]).filter(l=>l.line_kind!=="charge" && l.line_kind!=="service" && !tradeIs(l)).forEach(l=>{   // 2026-11-30T07:00:00Z: traded Sl Nos are not on the PR
       const u = new Map([...used].map(([k,v])=>[k,v.qty])); add.forEach((q,k)=>u.set(k, imtR((u.get(k)||0)+q,4)));
       const k = prMatch(pr, l, u);
       if(!k){ bad.push("Line "+l.sl+" ("+([l.shape,l.spec,l.grade,l.size].filter(Boolean).join(" ")||l.description||"item")+") is not on "+prqLabel(pr)+" — pick its PR line on the PO, or amend the PR"); return; }
@@ -51432,6 +51600,66 @@ function QpdfViewer({ list, start, kind0, saved, onClose, onOpenQuote, user, onS
 // (phone, WhatsApp, email) and the customer's other contacts.
 
 // 2026-11-13T06:00: Admin › Logs › Save Failures — every save that failed: who, where, what, why; and whether it went through later
+// 2026-12-01T03:00:00Z: Admin › Logs › Integrity Log — what the midnight check (and the database rules) fixed or flagged,
+// with "Put back" for any fix, and "Run the check now". Needs structure_integrity_v1_2026-12-01.sql (both companies).
+const IG_SQL = "structure_integrity_v1_2026-12-01.sql";
+function IntegrityLogScreen({ user }){
+  const [rows,setRows] = useState(null); const [err,setErr] = useState(""); const [days,setDays] = useState(7);
+  const [kind,setKind] = useState(""); const [busy,setBusy] = useState(""); const [tick,setTick] = useState(0); const [ranAt,setRanAt] = useState(null);
+  useEffect(()=>{ (async()=>{ setRows(null); setErr(""); const from = new Date(Date.now()-days*864e5).toISOString();
+    const { data, error } = await sb.from("integrity_log_tbl").select("*").gte("run_at",from).order("run_at",{ascending:false}).limit(3000);
+    if(error){ setErr(/integrity_log_tbl|relation|schema cache/i.test(error.message||"") ? "Run "+IG_SQL+" first (both companies)." : error.message); setRows([]); return; }
+    setRows(data||[]); })(); },[days,tick]);
+  if(user?.role!=="super_admin") return h("div",{style:{padding:20}},"For Super Admins.");
+  const me = user.employee_name || user.username || "Super Admin";
+  const R0 = rows||[];
+  const stateOf = (r)=> r.reversed_at ? "back" : r.action;
+  const R = R0.filter(r=>!kind || stateOf(r)===kind);
+  const n = (k)=> R0.filter(r=>stateOf(r)===k).length;
+  const putBack = async(r)=>{
+    if(!confirm("Put this back as it was before the fix?\n\n"+(r.detail||r.rule)+"\n\nThe card / step reopens.")) return;
+    setBusy("r"+r.id);
+    try{ const { data, error } = await sb.rpc("integrity_reverse",{ p_log_id:r.id, p_by:me });
+      if(error) throw error; appToast(String(data||"Put back")); setTick(t=>t+1); }
+    catch(e){ alert("Couldn't put it back: "+(e.message||e)); }
+    finally{ setBusy(""); } };
+  const runNow = async()=>{
+    setBusy("run");
+    try{ const { data, error } = await sb.rpc("integrity_run",{ p_fix:true }); if(error) throw error;
+      setRanAt(new Date()); appToast(Number(data) ? "Check done — "+data+" item(s) fixed or flagged" : "Check done — nothing found"); setTick(t=>t+1); }
+    catch(e){ alert("The check didn't run: "+(e.message||e)); }
+    finally{ setBusy(""); } };
+  const box = (t, v, k, tone)=> h("div",{onClick:()=>setKind(kind===k?"":k),title:"Show only these (click again for all)",style:{cursor:"pointer",background:kind===k?tone[0]:"#fff",border:"1px solid "+(kind===k?tone[1]:colors.border),borderRadius:8,padding:"8px 12px",minWidth:130}},
+    h("div",{style:{fontSize:11.5,color:colors.muted}},t), h("div",{style:{fontSize:22,fontWeight:700,color:tone[1]}},v));
+  const td = { padding:"6px 8px", borderBottom:"1px solid #efede5", fontSize:12.5, verticalAlign:"top" };
+  const badge = (r)=>{ const s = stateOf(r); const m = { fixed:["Fixed","#e3f1ea","#0f7a5c"], flag:["To look at","#fdecea","#a3312a"], back:["Put back","#eef0f6","#3b4a7a"], cascade:["Carried through","#efe9fb","#5b3fa3"] }[s] || [s,"#f1f0ea","#555"];
+    return h("span",{style:{fontSize:11,fontWeight:700,borderRadius:9,padding:"1px 8px",background:m[1],color:m[2],whiteSpace:"nowrap"}},m[0]); };
+  return h("div",{"data-testid":"integrity-log",style:{padding:"14px 20px",maxWidth:1250}},
+    h("div",{style:{display:"flex",alignItems:"baseline",gap:10}}, h("div",{style:{fontSize:18,fontWeight:700}},"Integrity log"),
+      h("button",{"data-testid":"ig-run",onClick:runNow,disabled:busy==="run" || !!(ranAt && Date.now()-ranAt.getTime()<60000),style:{...btnSmall,marginLeft:"auto",fontWeight:700}},
+        busy==="run" ? "Checking…" : (ranAt && Date.now()-ranAt.getTime()<60000) ? "✓ Checked "+String(ranAt.getHours()).padStart(2,"0")+":"+String(ranAt.getMinutes()).padStart(2,"0") : "Run the check now")),
+    h("div",{style:{fontSize:12.5,color:colors.muted,marginBottom:8}},"The safety net. Every night at 00:00 the app checks that cards, steps and documents agree, fixes what is safe to fix and flags the rest. Each fix keeps the row as it was — “Put back” restores it. A quiet log means the rules are holding."),
+    h("div",{style:{display:"flex",gap:8,flexWrap:"wrap",marginBottom:10,alignItems:"stretch"}},
+      box("Fixed", n("fixed"), "fixed", ["#e3f1ea","#0f7a5c"]), box("To look at", n("flag"), "flag", ["#fdecea","#a3312a"]),
+      box("Carried through", n("cascade"), "cascade", ["#efe9fb","#5b3fa3"]), box("Put back", n("back"), "back", ["#eef0f6","#3b4a7a"]),
+      h("select",{value:days,onChange:e=>setDays(Number(e.target.value)),style:{...inputStyle,width:150,alignSelf:"center"}}, [1,7,30,90,365].map(d=>h("option",{key:d,value:d},"Last "+d+" day"+(d===1?"":"s"))))),
+    err ? h("div",{style:{color:colors.danger,marginBottom:8}},err) : null,
+    !rows ? h("div",{style:{color:colors.muted}},"Reading…") :
+    h("div",{style:{overflowX:"auto",background:"#fff",border:"1px solid "+colors.border,borderRadius:8}},
+      h("table",{style:{borderCollapse:"collapse",width:"100%",minWidth:960}},
+        h("thead",null, h("tr",null, ["When","How","Rule","Module","Reference","What","State",""].map((t,i)=>h("th",{key:i,style:{...td,background:"#f6f5ef",textAlign:"left",fontWeight:700}},t)))),
+        h("tbody",null, R.length ? R.map(r=>h("tr",{key:r.id,"data-testid":"ig-row"},
+            h("td",{style:{...td,whiteSpace:"nowrap"}},fmtDMYTime(r.run_at)),
+            h("td",{style:td}, r.source==="trigger" ? "Rule (at once)" : r.source==="check" ? "Night check" : (r.source||"—")),
+            h("td",{style:td},r.rule||"—"), h("td",{style:td},r.module||"—"), h("td",{style:{...td,whiteSpace:"nowrap"}},r.ref||"—"),
+            h("td",{style:{...td,maxWidth:380}}, r.detail||"—", r.reversed_at ? h("div",{style:{fontSize:11,color:colors.muted}},"Put back "+fmtDMYTime(r.reversed_at)+(r.reversed_by?" by "+r.reversed_by:"")) : null),
+            h("td",{style:td}, badge(r)),
+            h("td",{style:{...td,whiteSpace:"nowrap"}}, r.action==="fixed" && !r.reversed_at && r.before
+              ? h("button",{"data-testid":"ig-back",onClick:()=>putBack(r),disabled:busy==="r"+r.id,style:{...btnSmall,fontSize:11}}, busy==="r"+r.id ? "Putting back…" : "↶ Put back")
+              : null)))
+          : h("tr",null, h("td",{colSpan:8,style:{...td,color:colors.muted}}, kind ? "None of these in this period." : "Nothing fixed or flagged in this period — the rules are holding.")) ))));
+}
+
 function SaveFailsScreen({ user }){
   const [rows,setRows] = useState(null); const [err,setErr] = useState(""); const [days,setDays] = useState(7);
   useEffect(()=>{ (async()=>{ setRows(null); const from = new Date(Date.now()-days*864e5).toISOString();
@@ -62542,7 +62770,7 @@ function App() {
   if(tab==="imt_units" && accTabMode==="none") accTabMode = "view";
   if((tab==="orders_money" || OM_KEYS.includes(tab)) && accTabMode==="none") accTabMode = "full";
   if(MFG_KEYS.includes(tab) && accTabMode==="none") accTabMode = "full";   // 2026-11-15T20:00:00Z: the Production screens check their own posts   // 2026-11-15T11:00:00Z: the screen checks its own posts
-  if((tab==="os_std_days" || tab==="os_golive" || tab==="sales_desk" || tab==="my_plan" || tab==="followup_log" || tab==="order_review" || tab==="approvals" || tab==="my_day" || tab==="ship_awaited" || tab==="os_stale" || tab==="save_fails" || tab==="att_hub" || tab==="hr_pay" || tab==="hr_home" || tab==="dr_wall" || tab==="att_grid") && accTabMode==="none") accTabMode = "view";   // the screens check their own rights   // Build 2: the screens check their own rights
+  if((tab==="os_std_days" || tab==="os_golive" || tab==="sales_desk" || tab==="my_plan" || tab==="followup_log" || tab==="order_review" || tab==="approvals" || tab==="my_day" || tab==="ship_awaited" || tab==="os_stale" || tab==="save_fails" || tab==="integrity_log" || tab==="att_hub" || tab==="hr_pay" || tab==="hr_home" || tab==="dr_wall" || tab==="att_grid") && accTabMode==="none") accTabMode = "view";   // the screens check their own rights   // Build 2: the screens check their own rights
   if((tab==="imt_overrun" || tab==="sp_report" || tab==="sp_report_st") && accTabMode==="none") accTabMode = "view";   // Part B: the screens check their own access   // 2026-11-12: Unit tracker — the screen checks its own access   // 2026-11-03T07:00:00Z: the screen checks its own access
   { const _mk = modOfTab(tab); const _md = MOD_DEFS.find(m=>m.key===_mk); window.__modCur = { tab, module:_mk, level:_mLv, codeFree:!!(_md && _md.codeFree) }; window.__roGuard = _mLv==="view" || _mLv==="link"; }   // 2026-10-28T08:00:00Z
   return h("div",{style:{minHeight:"calc(100vh / var(--uiz,1))"}},
@@ -62714,7 +62942,8 @@ function App() {
     tab==="os_std_days"?h(NdMasterScreen,{user}):
     tab==="sales_desk"?h(SalesDeskScreen,{user}):   // 2026-11-12T20:00
     tab==="os_stale"?h(OsStaleScreen,{user}):
-    tab==="save_fails"?h(SaveFailsScreen,{user}):   // 2026-11-13T06:00   // 2026-11-13T00:00
+    tab==="save_fails"?h(SaveFailsScreen,{user}):
+    tab==="integrity_log"?h(IntegrityLogScreen,{user}):   // 2026-12-01T03:00:00Z   // 2026-11-13T06:00   // 2026-11-13T00:00
     tab==="my_plan"?h(MyPlanScreen,{user}):   // 2026-11-12T14:00 Build 2
     tab==="os_golive"?h(NdGoLiveScreen,{user}):
     (tab==="sp_report"||tab==="sp_report_st")?h(SpendReportScreen,{user}):   // 2026-11-12 Part B
@@ -64203,7 +64432,8 @@ const APPR_TYPES = {
   dc_pm:{ t:"Despatch — Production Manager", c:"#085041", bg:"#eaf9f4" }, dc_qc:{ t:"Despatch — QC consent", c:"#085041", bg:"#eaf9f4" }, dc_acc:{ t:"Invoice — approve & number", c:"#085041", bg:"#eaf9f4" },
   pbom:{ t:"Production BOM", c:"#5b3a99", bg:"#efe8fb" }, org_hr:{ t:"Org chart — HR approval", c:"#7a3e00", bg:"#fdf0e0" }, org_md:{ t:"Org chart — MD approval", c:"#7a3e00", bg:"#fdf0e0" },
   vdel:{ t:"Voucher delete", c:"#a3312a", bg:"#fdecea" }, docadd:{ t:"Add a missing document", c:"#5b3a99", bg:"#efe8fb" }, price:{ t:"Direct price to validate", c:"#854f0b", bg:"#fff4d6" },
-  discrep:{ t:"Accounts discrepancy", c:"#a3312a", bg:"#fdecea" }, pba:{ t:"Purchase BOM", c:"#0b5a40", bg:"#d7efe3" }, task:{ t:"Task card — Under Approval", c:"#5c5a50", bg:"#eeeeea" }, regret:{ t:"Regret", c:"#854f0b", bg:"#fff4d6" } };
+  discrep:{ t:"Accounts discrepancy", c:"#a3312a", bg:"#fdecea" }, pba:{ t:"Purchase BOM", c:"#0b5a40", bg:"#d7efe3" }, task:{ t:"Task card — Under Approval", c:"#5c5a50", bg:"#eeeeea" }, regret:{ t:"Regret", c:"#854f0b", bg:"#fff4d6" },
+  trade:{ t:"Trade a Sl No — MD concurrence", c:"#8a5a00", bg:"#fff0d6" } };   // 2026-11-30T07:00:00Z
 const APPR_CACHE = { at:0, items:[], p:null, notSent:[], toSend:[] };
 // 2026-11-13T12:00:00Z (task build): approvals are split — MY approvals (posts I hold; Purchase BOMs for a Super Admin)
 // and ON OTHERS' BEHALF (what I may approve for other posts), grouped by department.
@@ -64216,7 +64446,7 @@ function apprDeptOf(postKey){ return APPR_DEPT[postKey] || (/purchase/i.test(pos
 function apprSplit(items, who, user, isSelf, extraMine){
   const ps = apprPostsOf(who); const isSA = !!user && user.role==="super_admin" && isSelf; const isAdmin = !!user && user.role==="admin" && isSelf;
   const myRoles = user ? [user.role, user.baseRole, user._realRole].filter(Boolean) : [];
-  const own = (i)=> (i.posts||[]).some(p=>ps.includes(p)) || (isSA && (i.roles||[]).includes("super_admin")) || (isSelf && (i.loginRoles||[]).some(r=>myRoles.includes(r)));   // 2026-11-13T16:30:00Z: OA Commercial Terms also follows the Accounts Admin login
+  const own = (i)=> (i.posts||[]).some(p=>ps.includes(p)) || (isSA && (i.roles||[]).includes("super_admin") && !(i.posts||[]).some(k=>k && (postHolders(k)||[]).length)) /* 2026-12-01T03:00:00Z */ || (isSelf && (i.loginRoles||[]).some(r=>myRoles.includes(r)));   // 2026-11-13T16:30:00Z: OA Commercial Terms also follows the Accounts Admin login
   const seen = new Set(); const mine = [];
   [ ...(items||[]).filter(own), ...(extraMine||[]) ].forEach(i=>{ if(!seen.has(i.key)){ seen.add(i.key); mine.push(i); } });
   const others = isSelf ? (items||[]).filter(i=>!seen.has(i.key) && (isSA || (isAdmin && i.adminOwn))) : [];
@@ -64288,6 +64518,12 @@ async function apprLoad(force){
     { const by = new Map(); (prices||[]).forEach(l=>{ const k = l.reference_number; const x = by.get(k)||{ n:0, since:l.created_at }; x.n++; if(l.created_at && (!x.since || l.created_at<x.since)) x.since = l.created_at; by.set(k,x); });
       by.forEach((x,ref)=>items.push({ key:"price"+ref, type:"price", posts:["estimation_head"], adminOwn:true, ref, what:x.n+" direct-price line"+(x.n>1?"s":"")+" not checked", by:"", since:x.since, open:{ tab:"reports_pending_validation" } })); }
     (dis||[]).forEach(x=>items.push({ key:"dis"+x.id, type:"discrep", posts:["finance_director"], ref:"#"+(x.sl||x.id)+" "+(x.cat||""), what:"Waiting approval", by:"", since:x.updated_at||x.created_at, open:{ tab:"acc_discrep" } }));
+    // 2026-11-30T07:00:00Z: Sl Nos proposed for trading — the MD post (or a Super Admin) concurs, from the OA's 🔁 chip
+    try{ const r = await sb.from("estimates").select("reference_number,item_sl_no,model,trade").not("trade","is",null).limit(2000);
+      (r.error ? [] : (r.data||[])).filter(e=>tradeOf(e) && tradeOf(e).status==="proposed").forEach(e=>{ const t = tradeOf(e); const land = (Number(t.price)||0)+(Number(t.extra)||0); const m = t.oa ? (t.oa-land)/t.oa*100 : null;
+        items.push({ key:"trade"+e.reference_number+"-"+e.item_sl_no, type:"trade", posts:[md||"managing_director"], roles:["super_admin"], ref:String(e.reference_number)+" · Sl "+e.item_sl_no,
+          what:(e.model||"")+" — vendor "+tradeINR(land)+" vs OA "+tradeINR(t.oa)+(m!=null?" · margin "+m.toFixed(1)+"%"+(m<TRADE_WARN_PCT?" (under "+TRADE_WARN_PCT+"%)":""):"")+" · "+(t.vendors||[]).join(", "),
+          by:t.by||"", since:t.at, ct:String(e.reference_number), open:{ contract:String(e.reference_number) } }); }); }catch(e){}
     items.forEach(i=>{ i.days = apprDays(i.since); });
     const toSend = (sends||[]).filter(r=>!r.clock_paused).map(r=>{ const days = apprDays(r.created_at);
       return { key:"snd"+r.id, row:r, ref:r.doc_ref||"", what:r.title||"", owner:r.owner||"", mgr:r.manager_post||"", module:r.module||"", since:r.created_at, days, left:STALE_DAYS-days,
@@ -64307,7 +64543,7 @@ function apprRefresh(){ APPR_CACHE.at = 0; }
 const APPR_CATS = [
   ["Accounts",      ["oa_comm","dc_acc","vdel","discrep"]],
   ["BOM & pricing", ["pbom","pba","price"]],
-  ["Purchase",      ["po_pm","po_qc"]],
+  ["Purchase",      ["po_pm","po_qc","trade"]],
   ["Despatch",      ["dc_pm","dc_qc"]],
   ["Documents",     ["docadd"]],
   ["HR",            ["org_hr","org_md"]],
@@ -65120,6 +65356,7 @@ function PurchaseRegisterScreen({ user }){
   const [limit,setLimit] = useState(300);
   const [PB,setPB] = useState(null); const [bill,setBill] = useState("All");   // 213: bills against each PO
   const [lists,setLists] = useState(false);   // 217: PO lists
+  const [brcR,setBrcR] = useState(null); useEffect(()=>{ brLoad().then(setBrcR).catch(()=>{}); },[]);   // 2026-11-30T09:00:00Z: incomplete lines
   const load = useCallback(async()=>{
     pbLoad().then(setPB).catch(()=>setPB(null));
     try{
@@ -65143,7 +65380,8 @@ function PurchaseRegisterScreen({ user }){
   // 229: a Draft is either not sent for approval yet, or waiting (Purchase side / QC side)
   const aprSt = (p)=> p.stage!=="Draft" || p.source!=="App" ? "" : !p.submitted_at ? "notsent" : "wait";
   const mineWait = (p)=> aprSt(p)==="wait" && who && who.approvePM;
-  const stOk = (p)=> st==="All" || p.stage===st || (st==="_notsent" && aprSt(p)==="notsent") || (st==="_wait" && aprSt(p)==="wait") || (st==="_mine" && mineWait(p));
+  const incN = (p)=> (p.po_kind==="SPO" || ["Cancelled","Received"].includes(p.stage)) ? 0 : (L[p.po_no]||[]).filter(l=>poLineMissing({ ...l, line_kind:l.line_kind||"item" }, brcR && !brcR.missing ? brcR : null, p.po_kind).length).length;   // 2026-11-30T09:00:00Z
+  const stOk = (p)=> st==="All" || p.stage===st || (st==="_notsent" && aprSt(p)==="notsent") || (st==="_wait" && aprSt(p)==="wait") || (st==="_mine" && mineWait(p)) || (st==="_inc" && incN(p)>0);
   const shown = base.filter(p=> stOk(p) && (bill==="All" || billOf(p)===bill || (bill==="Not billed" && billOf(p)==="Late"))).sort((a,b)=> String(b.po_date||"").localeCompare(String(a.po_date||"")) || String(b.po_no).localeCompare(String(a.po_no)));
   const cnt = (s)=> base.filter(p=>s==="All"||p.stage===s).length;
   const srcCnt = (s)=> P.filter(p=>(fy==="all"||purFy(p.po_date)===fy) && (s==="All"||p.source===s)).length;
@@ -65183,7 +65421,8 @@ function PurchaseRegisterScreen({ user }){
       h("span",{style:{fontSize:11.5,color:colors.muted,marginLeft:10}},"Approval:"),
       chip(st,setSt,"_notsent","⚠ Not sent for approval",base.filter(p=>aprSt(p)==="notsent").length),
       chip(st,setSt,"_wait","Waiting approval",base.filter(p=>aprSt(p)==="wait").length),
-      who && (who.approvePM || who.approveQC) ? chip(st,setSt,"_mine","✅ Waiting my approval",base.filter(mineWait).length) : null),
+      who && (who.approvePM || who.approveQC) ? chip(st,setSt,"_mine","✅ Waiting my approval",base.filter(mineWait).length) : null,
+      chip(st,setSt,"_inc","⚠ Incomplete lines",base.filter(p=>incN(p)>0).length)),   // 2026-11-30T09:00:00Z
     h("div",{style:{display:"flex",gap:6,flexWrap:"wrap",alignItems:"center",marginBottom:10}}, h("span",{style:{fontSize:11.5,color:colors.muted}},"Source:"),
       [["All","All"],["App","App"],["FFS","FFS"],["Register","Old register"]].map(([k,l])=>chip(src,setSrc,k,l,srcCnt(k))),
       h("span",{style:{fontSize:11.5,color:colors.muted,marginLeft:10}},"Kind:"), [["All","All"],["PO","PO"],["SPO","Service PO"]].map(([k,l])=>chip(kind,setKind,k,l,null)),
@@ -65209,7 +65448,8 @@ function PurchaseRegisterScreen({ user }){
             h("td",{style:{...num,fontWeight:700}}, p.net_amt!=null?purMoney(p.net_amt,cur):"—"),
             h("td",{style:td}, h("span",{style:{fontSize:11,fontWeight:700,borderRadius:9,padding:"2px 8px",background:tone[0],color:tone[1],whiteSpace:"nowrap"}},p.stage),
               aprSt(p)==="notsent" ? h("div",{style:{fontSize:10.5,fontWeight:700,color:"#a3312a",whiteSpace:"nowrap",marginTop:2}},"⚠ not sent for approval") : null,
-              aprSt(p)==="wait" ? h("div",{style:{fontSize:10.5,whiteSpace:"nowrap",marginTop:2,color:colors.muted}},"PM "+(p.approved_pm_at?"✓":"…")+" · QC "+(p.approved_qc_at?"✓":"…")) : null),
+              aprSt(p)==="wait" ? h("div",{style:{fontSize:10.5,whiteSpace:"nowrap",marginTop:2,color:colors.muted}},"PM "+(p.approved_pm_at?"✓":"…")+" · QC "+(p.approved_qc_at?"✓":"…")) : null,
+              incN(p)>0 ? h("div",{"data-testid":"po-inc-badge",style:{fontSize:10.5,fontWeight:700,color:"#a3312a",whiteSpace:"nowrap",marginTop:2},title:"Lines with no shape / spec / grade / unit — the PDF, approval and the GRN wait for them"},"⚠ Incomplete · "+incN(p)+" line"+(incN(p)>1?"s":"")) : null),
             h("td",{style:{...td,fontSize:11.5,whiteSpace:"nowrap"}}, p.sent_how==="FFS" ? "FFS" : p.sent_on ? fmtDMY(p.sent_on)+(p.sent_how?" · "+p.sent_how:"") : "—"),
             h("td",{style:{...td,fontSize:11.5,maxWidth:220,whiteSpace:"normal"}}, pbBilledChip(pbSt[p.po_no])),
             h("td",{style:{...td,fontSize:11.5}}, p.owner_name||p.created_by||""));
@@ -65220,11 +65460,57 @@ function PurchaseRegisterScreen({ user }){
 }
 
 // ================= PO / SERVICE PO SCREEN =================
+// 2026-11-30T09:00:00Z: one PO per set of items — a half-made PO is completed, never made again.
+// Same items = the same PR line, or the same shape + spec + grade, or the same description (spec + grade spelt out),
+// inside the same contract (or, with no contract, the same "Purchased for" + detail). Everywhere: PO and Service PO.
+const PO_LIVE_OPEN = ["Approved","Sent","Partly received"];
+function poDupNorm(s){ return String(s||"").toLowerCase().replace(/[^a-z0-9]/g,""); }
+function poLineEmpty(l){ return !!l && l.line_kind!=="charge" && !String(l.shape||"").trim() && !String(l.description||"").trim() && !(Number(l.qty)>0) && !(Number(l.rate)>0) && !l.pr_line && !tradeIs(l); }
+function poDupKeys(l){ if(!l || l.line_kind==="charge" || l.source==="FFS" || tradeIs(l)) return [];
+  const k = []; if(l.pr_line) k.push("pr:"+l.pr_line);
+  if(String(l.shape||"").trim() && String(l.spec||"").trim()){ k.push("m:"+[l.shape,l.spec,l.grade||""].map(poDupNorm).join("|")); const sg = poDupNorm(String(l.spec||"")+String(l.grade||"")); if(sg.length>=8) k.push("d:"+sg); }
+  const d = poDupNorm(l.description); if(d.length>=8) k.push("d:"+d);
+  return Array.from(new Set(k)); }
+function poDupLineTxt(l){ return [l.shape,l.spec,l.grade].filter(Boolean).join(" ") || String(l.description||"").slice(0,70) || "—"; }
+function poDupScope(po){ const c = String(po.contract_ref||"").trim(); if(c) return { col:"contract_ref", val:c, label:"contract "+c };
+  const cat = poCatOf(po)||""; return { col:"spend_cat", val:cat, detail:String(po.spend_detail||"").trim(), label:(cat||"—")+(po.spend_detail?" · "+po.spend_detail:"") }; }
+async function poDupFind(po, lines){
+  const S = poDupScope(po); if(!S.val) return [];
+  const { data: ps, error } = await sb.from("po_register").select("id,po_no,po_kind,stage,status,owner_name,created_by,vendor_name,po_date,source,spend_detail,rev").eq(S.col,S.val);
+  if(error) return [];
+  const others = (ps||[]).filter(p=>p.po_no && p.po_no!==po.po_no && p.status!=="Cancel" && p.stage!=="Cancelled" && (S.col!=="spend_cat" || String(p.spend_detail||"").trim()===S.detail))
+    .map(p=>({ ...p, stage:p.stage || (p.status==="Closed"?"Received":"Sent") })).filter(p=>p.stage==="Draft" || PO_LIVE_OPEN.includes(p.stage));
+  if(!others.length) return [];
+  const { data: its } = await sb.from("po_register_items").select("po_no,sl,shape,spec,grade,description,pr_line,line_kind,source,qty,count_uom").in("po_no",others.map(p=>p.po_no));
+  const idx = new Map(); (its||[]).forEach(it=>poDupKeys(it).forEach(k=>{ if(!idx.has(k)) idx.set(k,[]); idx.get(k).push(it); }));
+  const byPo = new Map(others.map(p=>[p.po_no,p])); const hits = [];
+  (lines||[]).forEach(l=>{ const seen = new Set(); poDupKeys(l).forEach(k=>(idx.get(k)||[]).forEach(it=>{ if(seen.has(it.po_no) || !byPo.has(it.po_no)) return; seen.add(it.po_no); hits.push({ l, it, p:byPo.get(it.po_no) }); })); });
+  return hits;
+}
+function PoDupDialog({ hits, who, onOpen, onTake, onCancelPo, onClose }){
+  const by = new Map(); hits.forEach(x=>{ if(!by.has(x.p.po_no)) by.set(x.p.po_no, { p:x.p, rows:[] }); by.get(x.p.po_no).rows.push(x); });
+  return h("div",{"data-testid":"po-dup",style:{position:"fixed",inset:0,background:"rgba(0,0,0,.45)",zIndex:4200,display:"flex",alignItems:"flex-start",justifyContent:"center",padding:"60px 12px"}},
+    h("div",{style:{background:"#fff",borderRadius:10,width:640,maxWidth:"100%",padding:"16px 20px"}},
+      h("div",{style:{fontWeight:700,fontSize:15,color:"#8a2d2d"}},"Not saved — these items are already on a PO that is not finished"),
+      h("div",{style:{fontSize:12.5,color:colors.muted,margin:"4px 0 10px"}},"A half-made PO is completed, not made again. Open it and finish it — or, if it must go (another vendor, vendor backed out), cancel it with a reason and then save this one."),
+      Array.from(by.values()).map(({ p, rows })=>{ const mine = who && who.name && (p.owner_name===who.name);
+        return h("div",{key:p.po_no,style:{border:"1px solid #ead9c4",background:"#fffaf3",borderRadius:8,padding:"9px 12px",marginBottom:10}},
+          h("div",{style:{fontWeight:700,fontSize:13.5}}, p.po_no, h("span",{style:{fontWeight:400,color:colors.muted}}," · "+p.stage+" · "+(p.vendor_name||"no vendor yet")+" · "+(p.owner_name||p.created_by||"?")+" · "+fmtDMY(p.po_date))),
+          rows.map((x,i)=>h("div",{key:i,style:{fontSize:12,marginTop:3}},"• Your line "+x.l.sl+": "+poDupLineTxt(x.l)+"  →  its line "+x.it.sl+" ("+(Number(x.it.qty)||0)+" "+(x.it.count_uom||"")+")")),
+          h("div",{style:{display:"flex",gap:6,flexWrap:"wrap",marginTop:8}},
+            h("button",{"data-testid":"po-dup-open",onClick:()=>onOpen(p),style:btnPrimary},"Open "+p.po_no+" and complete it"),
+            who && who.pm && !mine ? h("button",{"data-testid":"po-dup-take",onClick:()=>onTake(p),style:{...btnSmall,borderColor:"#0f7a5c",color:"#0f5a3d"}},"Take it over (Purchase Manager) and open") : null,
+            (mine || (who && who.pm)) ? h("button",{"data-testid":"po-dup-cancel",onClick:()=>onCancelPo(p),style:{...btnSmall,borderColor:"#c0262d",color:"#a3312a"}},"Cancel "+p.po_no+" with a reason…") : null),
+          !mine && !(who && who.pm) ? h("div",{style:{fontSize:11.5,color:colors.muted,marginTop:6}},"It belongs to "+(p.owner_name||"another buyer")+". Only they or the Purchase Manager post ("+(postHolders("purchase_manager").join(" or ")||POST_VACANT_CONTACT)+") can cancel it or hand it over.") : null); }),
+      h("div",{style:{textAlign:"right"}}, h("button",{onClick:onClose,style:btnSecondary},"Close"))));
+}
 function purBlankLine(kind, sl){ return kind==="SPO" ? { _k:Math.random().toString(36).slice(2), sl, line_kind:"service", description:"", hsn:"", qty:1, count_uom:"Nos", price_basis:"count", rate:"", gst_pct:18 }
   : { _k:Math.random().toString(36).slice(2), sl, line_kind:"item", shape:"", spec:"", grade:"", size:"", description:"", qty:"", count_uom:"Nos", price_basis:"count", unit_wt:"", rate:"", gst_pct:18 }; }
 // 2026-11-12 Part B: what a PO is for — saved, else from its contract (ST/… = stock production, a contract = Contract)
 function poCatOf(po){ if(!po) return ""; if(po.spend_cat) return po.spend_cat; const c = String(po.contract_ref||"").trim(); if(!c) return ""; return /^ST\//i.test(c) || c==="Stock" ? "stock" : "oa"; }
-function PurchaseOrderEditor({ user, who:whoIn, poId, createKind, onClose, onChanged, prefill }){
+function PurchaseOrderEditor({ user, who:whoIn, poId:poIdIn, createKind, onClose, onChanged, prefill }){
+  const [pidOver,setPidOver] = useState(null); const poId = pidOver || poIdIn;   // 2026-11-30T09:00:00Z: "Open the half-made PO" switches the editor to it
+  const [dupDlg,setDupDlg] = useState(null);
   const [poDepts,setPoDepts] = useState([]);   // 2026-11-12 Part B: Consumables — the department
   useEffect(()=>{ sb.from("department_tbl").select("department").order("department").then(({ data })=>setPoDepts((data||[]).map(d=>d.department).filter(Boolean))).catch(()=>{}); },[]);
   const [who,setWho] = useState(whoIn||null);
@@ -65301,6 +65587,7 @@ function PurchaseOrderEditor({ user, who:whoIn, poId, createKind, onClose, onCha
   useEffect(()=>{ brLoad().then(c=>setBrc(c)).catch(()=>{}); },[]);
   useEffect(()=>{ if(po && po.po_no) mreqList(po.po_no).then(setMreqOpen).catch(()=>{}); },[po && po.po_no]);
   const [askSend,setAskSend] = useState(false);   // 229: Save → "Send for approval now?"
+  const [tradePick,setTradePick] = useState(false);   // 2026-11-30T07:00:00Z: + Traded Sl No
   useEffect(()=>{ if(askSend && po && po.id && !dirty){ setAskSend(false); submit(false); } },[askSend, po && po.id, dirty]);
   if(!po || !who) return h("div",{style:{position:"fixed",inset:0,background:"rgba(0,0,0,.35)",zIndex:1500,display:"flex",alignItems:"center",justifyContent:"center"}}, h("div",{style:{background:"#fff",padding:20,borderRadius:8}}, msg||"Opening…", msg?h("button",{onClick:onClose,style:{...btnSmall,marginLeft:10}},"Close"):null));
   const legacy = po.source!=="App";
@@ -65366,9 +65653,11 @@ function PurchaseOrderEditor({ user, who:whoIn, poId, createKind, onClose, onCha
       if(!pc) return "Say what the PO is for (Purchased for): Contract, Stock production, Factory maintenance, Consumables or Others.";
       if((pc==="oa" || pc==="stock") && !String(po.contract_ref||"").trim()) return "Give the "+(pc==="oa"?"contract no":"stock contract no (ST/…)")+" the PO is for.";
       if(imtNonBom(pc) && !String(po.spend_detail||"").trim()) return pc==="maint" ? "Factory maintenance: give the machine / area." : pc==="cons" ? "Consumables: pick the department." : "Others: give the reason."; }
-    const real = lines.filter(l=>l.line_kind!=="charge");
+    const real = lines.filter(l=>l.line_kind!=="charge" && !poLineEmpty(l));   // 2026-11-30T09:00:00Z: an untouched blank line is dropped
     if(!real.length) return "Add at least one line.";
     for(const l of real){ const n = "Line "+l.sl+": ";
+      if(poCatOf(po)==="oa" && l.line_kind==="item" && !l.id && !l.pr_line && !tradeIs(l) && !String(l.shape||"").trim())   // 2026-11-30T09:00:00Z: contract PO lines are not typed
+        return n+"a contract PO takes its lines from the PR or “+ Items from the contract's BOM” — not typed. An item not on the BOM: the Technical Head post ("+(postHolders("technical_head").join(" or ")||POST_VACANT_CONTACT)+") amends the Production BOM first.";
       if(l.line_kind==="item" && !l.shape && !String(l.description||"").trim()) return n+"pick Shape / Spec / Grade or type a description.";
       if(l.line_kind==="service" && !String(l.description||"").trim()) return n+"say what the service is.";
       if(!(Number(l.qty)>0)) return n+"quantity is needed.";
@@ -65378,8 +65667,25 @@ function PurchaseOrderEditor({ user, who:whoIn, poId, createKind, onClose, onCha
       if(l.price_basis==="kg" && String(l.count_uom||"").toLowerCase()!=="kg" && !(Number(l.unit_wt)>0)) return n+"priced per Kg — give the weight of one "+(l.count_uom||"No")+" in kg."; }
     return "";
   };
+  const poDupGate = async()=>{   // 2026-11-30T09:00:00Z
+    const real = lines.filter(l=>!poLineEmpty(l));
+    let hits = []; try{ hits = await poDupFind(po, real); }catch(x){ return {}; }
+    if(!hits.length) return {};
+    const drafts = hits.filter(x=>x.p.stage==="Draft");
+    if(drafts.length){ await loadPostPeople(); setDupDlg({ hits:drafts }); return null; }
+    // a repeat of a live (approved / sent / part received) PO: allowed with a reason. PR lines are also held to the PR balance at approval.
+    const rep = hits.filter(x=>!String(x.l.notes||"").includes("Repeat of "+x.p.po_no));
+    if(!rep.length) return {};
+    const list = Array.from(new Set(rep.map(x=>x.p.po_no+" ("+x.p.stage+", "+(x.p.vendor_name||"")+")")));
+    const why = prompt("These items are already on "+list.join(", ")+":\n\n"+rep.map(x=>"• Line "+x.l.sl+": "+poDupLineTxt(x.l)+" — on "+x.p.po_no+" line "+x.it.sl+" ("+(Number(x.it.qty)||0)+" "+(x.it.count_uom||"")+")").join("\n")+"\n\nA repeat order needs a reason. The Purchase Manager sees it when approving. (Lines from the PR are also held to the PR balance.)");
+    if(why==null){ return null; }
+    if(String(why).trim().length<5){ alert("Not saved — a repeat order needs a reason."); return null; }
+    const add = {}; rep.forEach(x=>{ const t = "Repeat of "+x.p.po_no+" — "+String(why).trim(); add[x.l._k] = add[x.l._k] ? add[x.l._k]+"; "+t : t; });
+    return add;
+  };
   const save = async(extra)=>{
     const e = validate(); if(e){ alert(e); return null; }
+    const dupNotes = await poDupGate(); if(dupNotes===null) return null;   // 2026-11-30T09:00:00Z: no second PO for the same items
     if(!po.id){ const hb = await ohPoBlock(po.contract_ref, "no new PO can be made"); if(hb){ alert(hb); return null; } }   // 2026-11-15T06:00:00Z: ON HOLD
     if(po.id && Number(po.rev)>0){ const g = await purAmdGuard(po, lines); if(g){ alert(g); return null; } }   // 217
     setBusy(true); setMsg("");
@@ -65408,12 +65714,12 @@ function PurchaseOrderEditor({ user, who:whoIn, poId, createKind, onClose, onCha
       }
       try{ await sb.from("po_register").update({ total_amt:t.basic, total_addition:t.add, cgst_amt:t.cgst, sgst_amt:t.sgst, igst_amt:t.igst }).eq("id",p.id); }catch(e){}   // 2026-10-31T14:00:00Z: basic / footer / taxes stored again
       await sb.from("po_register_items").delete().eq("po_no",p.po_no).or("source.is.null,source.neq.FFS");
-      const rows = lines.map((l,i)=>{ const a = purLineAmt(l); const k = sugKey(l); const sg = sug[k]||null;
+      const rows = lines.filter(l=>!poLineEmpty(l)).map((l,i)=>{ const a = purLineAmt(l); const k = sugKey(l); const sg = sug[k]||null;
         return { po_no:p.po_no, sl: Number(po.rev)>0 ? (Number(l.sl)||i+1) : i+1, line_kind:l.line_kind||"item", shape:l.shape||null, spec:l.spec||null, grade:l.grade||null, size:l.size||null,
           description: l.description || [l.shape,l.spec,l.grade].filter(Boolean).join(" ") || null, hsn:l.hsn||null, qty:Number(l.qty)||0, uom:l.count_uom||null, count_uom:l.count_uom||null,
           price_basis:l.price_basis||"count", unit_wt:Number(l.unit_wt)||null, total_wt:a.wt, rate:Number(l.rate)||0, amount: l.line_kind==="charge" ? purChargeAmt(l, t.basic) : a.amt, charge_basis: l.line_kind==="charge" ? (l.charge_basis||"Flat") : null, received_qty: l.received_qty!=null ? l.received_qty : null, gst_pct:l.gst_pct===""||l.gst_pct==null?null:Number(l.gst_pct),
           master_rate: sg && sg.find(s=>s.src==="Master") ? sg.find(s=>s.src==="Master").rate : null,
-          rate_overridden: !!(sg && sg.some(s=>Number(l.rate) > s.rate*(1+PUR_WARN))), suggest: sg, notes:l.notes||null, ...(anyMtc ? { mtc: l.line_kind==="charge" ? null : (l.mtc||null) } : {}), ...(l.pr_line ? { pr_line:l.pr_line } : {}),
+          rate_overridden: !!(sg && sg.some(s=>Number(l.rate) > s.rate*(1+PUR_WARN))), suggest: sg, notes:(dupNotes && dupNotes[l._k] ? [l.notes, dupNotes[l._k]].filter(Boolean).join(" · ") : l.notes)||null, ...(anyMtc ? { mtc: l.line_kind==="charge" ? null : (l.mtc||null) } : {}), ...(l.pr_line ? { pr_line:l.pr_line } : {}), ...(tradeIs(l) ? { source:l.source } : {}),
           ...(l.plan || l.plan_bom ? { plan:l.plan||null, plan_bom:l.plan_bom||null, plan_why:l.plan_why||null } : {}) }; });   // 2026-11-23T06:00:00Z
       if(rows.length){ const r = await sb.from("po_register_items").insert(rows); if(r.error) throw (/pr_line/.test(r.error.message||"") ? new Error("Run "+PRQ_SQL+" first (both companies) — the PO line keeps its PR line.") : /plan/.test(r.error.message||"") ? new Error("Run "+BR3_SQL+" first (both companies) — the PO line keeps its Dimension Plan.") : r.error); }
       const { data: ls } = await sb.from("po_register_items").select("*").eq("po_no",p.po_no);
@@ -65425,6 +65731,7 @@ function PurchaseOrderEditor({ user, who:whoIn, poId, createKind, onClose, onCha
   };
   const submit = async(skipAsk)=>{
     { const g = lineGate("sending it for approval"); if(g){ alert(g); return; } }   // 2026-11-22T18:30:00Z
+    { const tg = await tradePoGate(po, lines, user); if(tg){ alert(tg); return; } }   // 2026-11-30T07:00:00Z
     { const hb = await ohPoBlock(po.contract_ref, "no PO can be sent for approval"); if(hb){ alert(hb); return; } }   // 2026-11-15T06:00:00Z: ON HOLD
     if(po.po_kind!=="SPO"){ const m = po.mtc||{};   // 217
       if(!m.type){ alert("Set the material certificate first (Documents tab): 3.1, 3.2, 3.1 & 3.2, Not required or Others."); setTab("docs"); return; }
@@ -65451,9 +65758,13 @@ function PurchaseOrderEditor({ user, who:whoIn, poId, createKind, onClose, onCha
   const approve = async(which, stagesIn)=>{   // 237: the Purchase Manager's approval completes it; a 3.2 PO needs its inspection stages
     if(dirty){ alert("Save first."); return; }
     { const g = lineGate("its approval"); if(g){ alert(g); return; } }   // 2026-11-22T18:30:00Z
+    { const rp = lines.filter(l=>/Repeat of /.test(String(l.notes||"")));   // 2026-11-30T09:00:00Z: a repeat order, with its reason
+      if(rp.length && !confirm("This PO repeats items already on another live PO:\n\n"+rp.map(l=>"• Line "+l.sl+": "+poDupLineTxt(l)+" — "+String(l.notes).match(/Repeat of [^·]*/)[0]).join("\n")+"\n\nApprove it anyway?")) return; }
     { const g = await poPlanOverGate(po, lines, user); if(g){ alert(g); return; } }   // 2026-11-23T06:00:00Z
     { const hb = await ohPoBlock(po.contract_ref, "no PO can be approved"); if(hb){ alert(hb); return; } }   // 2026-11-15T06:00:00Z: ON HOLD
-    { const g = await ospPurGate(po.contract_ref, po.po_no);   // 2026-11-01T06:00:00Z: no PO release before the Super Admin approves the purchase
+    { const tg = await tradePoGate(po, lines, user); if(tg){ alert(tg); return; } }   // 2026-11-30T07:00:00Z: Sl No PO value vs the MD's concurrence
+    const allTrade = lines.filter(l=>l.line_kind!=="charge").length>0 && lines.filter(l=>l.line_kind!=="charge").every(tradeIs);   // the MD's concurrence is the purchase approval
+    if(!allTrade){ const g = await ospPurGate(po.contract_ref, po.po_no);   // 2026-11-01T06:00:00Z: no PO release before the Super Admin approves the purchase
       if(!g.ok){ alert("Contract "+g.cn+" is waiting for "+(g.stage==="pr"?"its PR release (Stores / Purchase Manager)":g.stage==="pa"?"the purchase approval (Super Admin)":"its Purchase BOM approval (Super Admin) and then the PR release")+" on the Order Status board.\n\n"+po.po_no+" can stay a draft and be edited; it can be approved once the purchase is approved."); return; } }
     { const pe = await prPoGate(po, lines).catch(()=>"");   // 2026-11-14T02:00:00Z: PR released, PR lines not exceeded
       if(pe){ alert(pe+"\n\n"+po.po_no+" stays as it is — it can be approved once this is put right."); return; } }
@@ -65488,6 +65799,7 @@ function PurchaseOrderEditor({ user, who:whoIn, poId, createKind, onClose, onCha
   };
   const pdf = async()=>{
     { const g = lineGate("the PDF"); if(g){ alert(g); return; } }   // 2026-11-22T18:30:00Z
+    { const tg = await tradePoGate(po, lines, user); if(tg){ alert(tg); return; } }   // 2026-11-30T07:00:00Z
     try{ if(po.source==="App") await purPdfPack(po, lines, vendor); else await purPdf(po, lines, vendor); }catch(e){ if(!/stale items/i.test(e.message||"")) alert("PDF failed: "+(e.message||e)); return; }
     if(po.stage==="Approved" && (isOwner || who.pm || who.sa)) setSentDlg({ on:toISODate(new Date()), to:po.vendor_contact||"", how:"Email", note:"", link:"", ask:true });   // 2026-11-24T04:00:00Z
   };
@@ -65546,17 +65858,39 @@ function PurchaseOrderEditor({ user, who:whoIn, poId, createKind, onClose, onCha
     setPo(p=>({ ...p, ...patch })); setReasonDlg(null); stepRefresh(user); onChanged && onChanged();
   };
   const close = ()=>{ if(dirty && !confirm("Close without saving the changes?")) return; setUnsavedGuard(false); onClose(); };
+  // 2026-11-30T09:00:00Z: the half-made PO
+  const dupOpen = (p)=>{ if(!po.id && dirty && !confirm("Your new PO is not saved — it is dropped and "+p.po_no+" opens. Go ahead?")) return; setUnsavedGuard(false); setDirty(false); setDupDlg(null); setMsg(""); setPo(null); setLines([]); setPidOver(p.id); };
+  const takeOver = async(p)=>{
+    const { error } = await sb.from("po_register").update({ owner_name:who.name, updated_by:user.username, updated_at:new Date().toISOString() }).eq("id",p.id);
+    if(error){ alert("Could not take it over: "+error.message); return false; }
+    await logAudit("UPDATE","po_register",p.po_no,"Taken over by "+who.name+" (Purchase Manager post) from "+(p.owner_name||"—")+" to complete it",user.username||"");
+    if(p.owner_name && p.owner_name!==who.name) await notifyPeople([p.owner_name], p.po_no+" ("+(p.vendor_name||"draft")+") was taken over by "+who.name+" (Purchase Manager) to complete it.", "info", { kind:"open", open:{ po:p.po_no } });
+    appToast("✓ "+p.po_no+" is yours now"); return true; };
+  const dupTake = async(p)=>{ if(await takeOver(p)) dupOpen({ ...p, owner_name:who.name }); };
+  const dupCancel = async(p)=>{
+    const r = prompt("Cancel "+p.po_no+" ("+(p.vendor_name||"draft")+") — why? (e.g. vendor backed out, buying from another vendor)"); if(r==null) return;
+    if(String(r).trim().length<5){ alert("Write the reason."); return; }
+    const now = new Date().toISOString();
+    const { error } = await sb.from("po_register").update({ stage:"Cancelled", status:"Cancel", cancelled_by:who.name, cancelled_at:now, cancel_reason:String(r).trim(), updated_by:user.username, updated_at:now }).eq("id",p.id);
+    if(error){ alert("Could not cancel: "+error.message); return; }
+    try{ await stepCloseFor(p.po_kind||"PO", p.po_no, "PO cancelled: "+String(r).trim(), who.name); }catch(e){}
+    await logAudit("UPDATE","po_register",p.po_no,"Cancelled (half-made, items to go on "+(po.po_no||"a new PO")+"): "+String(r).trim(),user.username||"");
+    if(p.owner_name && p.owner_name!==who.name) await notifyPeople([p.owner_name], p.po_no+" was cancelled by "+who.name+": "+String(r).trim(), "info");
+    const left = (dupDlg && dupDlg.hits||[]).filter(x=>x.p.po_no!==p.po_no);
+    setDupDlg(left.length ? { hits:left } : null);
+    setMsg(p.po_no+" is cancelled. "+(left.length ? "Deal with the other PO too, then save." : "Now press Save to keep this PO.")); appToast("✓ "+p.po_no+" cancelled");
+  };
   // ---- layout ----
   const lab = { fontSize:11, color:colors.muted, marginBottom:2, display:"block" };
   const inp = { ...inputStyle, padding:"6px 8px", fontSize:12.5 };
   const ro = !canEdit;
   const lineGate = (what)=>{   // 2026-11-22T18:30:00Z
-    if(legacy || po.po_kind==="SPO") return "";
+    if(po.po_kind==="SPO") return "";   // 2026-11-30T09:00:00Z: old / imported POs are no longer exempt
     const bad = lines.map(l=>[l, poLineMissing(l, brc, po.po_kind)]).filter(x=>x[1].length);
     if(!bad.length && !mreqOpen.length) return "";
     return "PO "+(po.po_no||"")+": "+what+" waits until every line is complete.\n\n"+bad.map(([l,m])=>"• Line "+l.sl+": "+m.join(", ")).join("\n")+
       (mreqOpen.length ? (bad.length?"\n":"")+"• Waiting for master requests: "+mreqOpen.map(mreqWhat).join("; ") : "")+
-      "\n\nPick them from the masters on the line. A value not in the master: choose “+ request …” in that drop-down.";
+      (legacy ? "\n\nThis PO came from "+purSourceLabel(po.source)+": press “Amend PO…” to make it an app PO, then fill the lines from the masters." : "\n\nPick them from the masters on the line. A value not in the master: choose “+ request …” in that drop-down.");
   };
   const askMaster = async(kind, l)=>{   // 2026-11-30T04:00:00Z: Request master (one modal, app-wide)
     if(!po.po_no || dirty){ alert("Save the PO first (as Draft) — the request needs its PO number and line."); return; }
@@ -65803,6 +66137,7 @@ function PurchaseOrderEditor({ user, who:whoIn, poId, createKind, onClose, onCha
           po.id && po.stage==="Approved" && (isOwner || who.pm || who.sa) ? h("button",{onClick:()=>setSentDlg({ on:toISODate(new Date()), to:po.vendor_contact||"", how:"Email", note:"", link:"" }),style:{...btnPrimary,background:"#085041"}},"Mark as sent…") : null,
           !legacy && po.id && po.stage==="Approved" && (who.make||isOwner) ? h("button",{onClick:()=>setReasonDlg("reopen"),style:btnSmall},"Reopen to edit…") : null,
           po.id && ["Sent","Partly received","Received"].includes(po.stage) && (isOwner||who.pm||who.sa) ? h("button",{onClick:()=>setAmdDlg({ why:"", what:[] }),style:{...btnSmall,color:"#8a5200",borderColor:"#c47a00",fontWeight:700}},"Amend PO…") : null,
+          !legacy && po.id && po.stage==="Draft" && who.pm && !isOwner ? h("button",{"data-testid":"po-take-over",onClick:async()=>{ if(!confirm("Take "+po.po_no+" over from "+(po.owner_name||"its maker")+" to complete it?")) return; if(await takeOver(po)) setPo(p=>({ ...p, owner_name:who.name })); },style:{...btnSmall,borderColor:"#0f7a5c",color:"#0f5a3d"}},"Take over") : null,   // 2026-11-30T09:00:00Z
           !legacy && po.id && po.stage==="Draft" && !who.cancel && (isOwner || who.pm) ? h("button",{"data-testid":"po-draft-delete",onClick:async()=>{ if(!(await draftDelConfirm("Draft PO "+po.po_no+(po.vendor_name?" — "+po.vendor_name:"")))) return; await cancelPo("Draft discarded by the person who made it"); },style:{...btnSmall,color:"#8a2d2d"}},"Discard draft PO") : null,
           !legacy && po.id && po.stage!=="Cancelled" && po.stage!=="Received" && who.cancel ? h("button",{onClick:async()=>{ if(po.stage!=="Draft" && !who.sa){ const c = prompt("PO "+po.po_no+" has been issued ("+po.stage+"). Cancelling it needs a Deletion code from a Super Admin:"+delCodeFrom()); if(c===null) return; const r = await verifyAndConsumeDeletionCode(c, user?.username||"unknown"); if(!r.ok){ alert(r.reason); return; } } setReasonDlg("cancel"); },style:{...btnSmall,color:"#8a2d2d"}},"Cancel PO…") : null,
           h("button",{onClick:close,style:btnSmall},"Close"))),
@@ -65887,9 +66222,16 @@ function PurchaseOrderEditor({ user, who:whoIn, poId, createKind, onClose, onCha
               h("td",{style:{...lineCell,textAlign:"right"}}, legacy ? (l.received_qty!=null ? String(Number(l.received_qty)) : "") : canEdit ? h("button",{onClick:()=>delLine(l._k),title:"Remove the line",style:{...btnSmall,padding:"2px 7px"}},"✕") : null));
           })))),
       canEdit ? h("div",{style:{display:"flex",gap:6,flexWrap:"wrap",marginBottom:10}},
-        h("button",{onClick:()=>addLine("item"),style:btnSmall}, po.po_kind==="SPO"?"+ Service":"+ Item"),
+        po.po_kind==="SPO" || poCatOf(po)!=="oa" ? h("button",{onClick:()=>addLine("item"),style:btnSmall}, po.po_kind==="SPO"?"+ Service":"+ Item")
+          : h("span",{"data-testid":"po-no-typed",title:"A contract PO takes its lines from the PR or the contract's BOM. An item not on the BOM: the Technical Head post amends the Production BOM first.",style:{fontSize:11.5,color:colors.muted,alignSelf:"center",padding:"0 4px"}},"Contract PO: lines from the PR / BOM only"),   // 2026-11-30T09:00:00Z
         h("button",{onClick:()=>addLine("charge"),style:btnSmall},"+ Charge (freight, P&F, testing)"),
-        po.po_kind!=="SPO" ? h("button",{onClick:fromBom,style:btnSmall},"+ Items from the contract's BOM") : null) : null,
+        po.po_kind!=="SPO" ? h("button",{onClick:fromBom,style:btnSmall},"+ Items from the contract's BOM") : null,
+        po.po_kind!=="SPO" && String(po.contract_ref||"").trim() ? h("button",{"data-testid":"po-add-trade",onClick:()=>setTradePick(true),style:{...btnSmall,borderColor:"#c58a1c",color:"#8a5a00"},title:"A Sl No the MD concurred for trading — the whole item"},"+ Traded Sl No") : null) : null,
+      tradePick ? h(TradePoPick,{ po, onClose:()=>setTradePick(false), onPick:(e)=>{ const t = tradeOf(e); const q = tradeQty(e); const src = tradeKey(po.contract_ref, e.item_sl_no);
+        if(lines.some(l=>l.source===src)){ alert("Sl "+e.item_sl_no+" is already on this PO."); return; }
+        const sl = Number(po.rev)>0 ? Math.max(0, ...lines.map(l=>Number(l.sl)||0))+1 : lines.length+1;
+        setLines(ls=>[...ls, { _k:Math.random().toString(36).slice(2), sl, line_kind:"item", source:src, description:"Sl "+e.item_sl_no+" — "+[e.model, e.description].filter(Boolean).join(" — ")+" (traded, complete)", hsn:e.gst_hsn_sac||"", qty:q, count_uom:"Nos", price_basis:"count", rate: q ? Math.round((Number(t.price)||0)/q*100)/100 : "", gst_pct:"" }]);
+        setDirty(true); setTradePick(false); } }) : null,
       h("div",{style:{display:"flex",gap:14,flexWrap:"wrap",alignItems:"flex-start",justifyContent:"space-between"}},
         h("label",{style:{display:"block",flex:"1 1 320px",maxWidth:560}}, h("span",{style:lab},"Subject on the cover letter (optional)"), h("input",{value:po.subject||"",disabled:ro,onChange:e=>setH({ subject:e.target.value }),placeholder:"e.g. Purchase Order for SS pipe, plate and flanges",style:inp})),
         totalsBox())) : null,
@@ -65914,6 +66256,7 @@ function PurchaseOrderEditor({ user, who:whoIn, poId, createKind, onClose, onCha
         h("div",{style:{display:"flex",gap:8,justifyContent:"flex-end",marginTop:12}},
           h("button",{onClick:markSent,style:{...btnPrimary,background:"#085041"}},"Mark as sent"),
           h("button",{onClick:()=>setSentDlg(null),style:btnSmall}, sentDlg.ask?"Not yet":"Cancel")))) : null,
+    dupDlg ? h(PoDupDialog,{ hits:dupDlg.hits, who, onOpen:dupOpen, onTake:dupTake, onCancelPo:dupCancel, onClose:()=>setDupDlg(null) }) : null,   // 2026-11-30T09:00:00Z
     reasonDlg ? h(ReasonDialog,{ title: reasonDlg==="reopen" ? "Reopen "+po.po_no+" to edit" : "Cancel "+po.po_no,
       subtitle: reasonDlg==="reopen" ? "It has not been sent yet: it goes back to Draft with the same number, the approvals are cleared and the send card closes. It needs approval again." : "The PO stays in the register as Cancelled, with this reason. Tell the vendor.",
       placeholder: reasonDlg==="reopen" ? "What needs changing (e.g. vendor revised the rate before we sent it)" : "Why it is cancelled",
@@ -71463,6 +71806,7 @@ const mreqErrMissing = (e)=> /master_req_tbl|relation|schema cache|does not exis
 // what a PO line still needs
 function poLineMissing(l, C, kind){
   if(!l || l.line_kind==="charge" || l.line_kind==="service" || l.source==="FFS" || kind==="SPO") return [];
+  if(tradeIs(l)) return String(l.count_uom||l.uom||"").trim() ? [] : ["unit"];   // 2026-11-30T07:00:00Z: a traded Sl No is the whole item — no shape / spec
   const m = [];
   if(!String(l.shape||"").trim()) return ["shape"];
   const f = (C && C.fam && C.fam.get(brK(l.shape))) || "";
@@ -71550,7 +71894,7 @@ async function mreqResolve(req, how, val, by){
   const now = new Date().toISOString();
   const { error: ue } = await sb.from("master_req_tbl").update({ status:"done", resolved_value:val, resolved_how:how, resolved_by:by, resolved_at:now }).eq("id",req.id); if(ue) throw new Error(ue.message);
   const { data: cs } = await sb.from("task_tbl").select("id").like("ref","MREQ:"+req.id+":%").neq("status","done");
-  for(const c of (cs||[])) await sb.from("task_tbl").update({ status:"done", done_at:now }).eq("id",c.id);
+  for(const c of (cs||[])) await sb.from("task_tbl").update({ status:"done", moved_by:by||"App", moved_at:now, moved_what:"Master request done" }).eq("id",c.id);   // 2026-11-30T04:30:00Z: task_tbl has no done_at — that update never closed the cards
   try{ await notifyPeople([req.requested_by], "✓ Master request done — "+(MREQ_KIND[req.kind]||"Master")+" “"+val+"”"+(how==="use"?" (already in the master)":" (in the master now)")+(mreqWhere(req)?" — "+mreqWhere(req):"")+". Pick it there.", "info"); }catch(e){}
   return val;
 }
@@ -71794,7 +72138,7 @@ async function poIncSweep(by){
       const o = p.owner_name || p.created_by || ""; if(!o) return; (own.get(o) || own.set(o,[]).get(o)).push({ p, l, m }); });
     const today = toISODate(new Date());
     const { data: cards } = await sbBg("task_tbl").select("*").like("ref","POINC:%").neq("status","done");
-    for(const c of (cards||[])){ const o = String(c.ref).slice(6); if(!own.has(o)) await sbBg("task_tbl").update({ status:"done", done_at:new Date().toISOString() }).eq("id",c.id); }
+    for(const c of (cards||[])){ const o = String(c.ref).slice(6); if(!own.has(o)) await sbBg("task_tbl").update({ status:"done", moved_by:"App", moved_at:new Date().toISOString(), moved_what:"No PO lines left to complete" }).eq("id",c.id); }   // 2026-11-30T04:30:00Z
     for(const [o, xs] of own){
       const items = xs.slice(0,200).map(x=>({ id:taskNewId(), text:"PO "+x.p.po_no+" line "+x.l.sl+" ("+(x.l.shape||x.l.description||"no shape")+"): "+x.m.join(", "), due:wdAdd(today,2), done:false, items:[] }));
       const ex = (cards||[]).find(c=>c.ref==="POINC:"+o);
@@ -72114,6 +72458,7 @@ async function pbcIssues(cn){
     sb.from("estimate_lines").select("id,item_sl_no,component,sub_assembly,material_shape,material_spec,grade,qty_required,uom,buy,cutting_plan_layout_size,cutting_plan_qty").eq("reference_number",String(cn)),
     sb.from("estimates").select("item_sl_no,order_qty").eq("reference_number",String(cn)) ]);
   if(error) return { missing: brErrMissing(error), err:error.message };
+  const TS = await tradeSlSet(cn); if(TS.size){ for(let i=(ls||[]).length-1;i>=0;i--) if(TS.has(Number(ls[i].item_sl_no))) ls.splice(i,1); }   // 2026-11-30T07:00:00Z: traded Sl Nos
   const oq = new Map((es||[]).map(e=>[Number(e.item_sl_no), Number(e.order_qty)||1]));
   const out = [];
   (ls||[]).forEach(l=>{
@@ -72553,7 +72898,7 @@ function EmkModal({ cn, user, onClose, onDone }){
       const r = d.row ? await sb.from("stock_earmark_tbl").update(up).eq("contract_number",String(cn)) : await sb.from("stock_earmark_tbl").insert({ contract_number:String(cn), due_at:toISODate(new Date()), created_by:me, ...up });
       if(r.error) throw r.error;
       const { data: cs } = await sb.from("task_tbl").select("id").like("ref","EMK:"+cn+":%").neq("status","done");
-      for(const c of (cs||[])) await sb.from("task_tbl").update({ status:"done", done_at:now }).eq("id",c.id);
+      for(const c of (cs||[])) await sb.from("task_tbl").update({ status:"done", moved_by:me||"App", moved_at:now, moved_what:"Done" }).eq("id",c.id);   // 2026-11-30T04:30:00Z: no done_at on task_tbl
       let to = []; try{ const o = await poOwnerOf(cn); if(o && o.owner) to.push(o.owner); }catch(e){} try{ to = to.concat(postHolders("purchase_manager")); }catch(e){}
       try{ await notifyPeople(Array.from(new Set(to)), "📦 Stores earmark done for "+cn+" by "+me+": "+(out.length ? out.length+" tag"+(out.length===1?"":"s")+" set aside" : "nothing in stock")+". Open the Purchase BOM and ⟳ Refresh.", "stock"); }catch(e){}
       await logAudit("UPDATE","stock_earmark_tbl",String(cn),"Stock earmark done: "+(out.length ? out.map(x=>x.tag+" "+imtQ(x.qty)+" "+x.uom).join("; ") : "nothing in stock"),me);
@@ -72872,8 +73217,297 @@ const OBS_POSTS = { c1:["production_manager"], c2:["production_manager"], c3:["q
 const OBS_ORDER = ["so","doc","ph","wo","bom","pbm","pbe","pba","pr","pur","ps","c1","c2","c3","c4","c5","c8","c9","c6","hold"];
 const obsMoney = (ccy, v)=>{ const sym = { INR:"₹", USD:"$", EUR:"€", GBP:"£", AED:"AED " }[ccy] || ((ccy||"")+" "); return sym+Math.round(Number(v)||0).toLocaleString(ccy==="INR"?"en-IN":"en-US"); };
 const obsTotals = (rows)=>{ const t = {}; rows.forEach(r=>{ t[r.ccy] = (t[r.ccy]||0)+(Number(r.val)||0); }); return Object.keys(t).sort((a,b)=>a==="INR"?-1:b==="INR"?1:a.localeCompare(b)).map(c=>obsMoney(c,t[c])).join(" + ") || "—"; };
+// ===================== 2026-12-01T06:00:00Z: 💡 INSIGHTS on Order Status › Reports › Orders by stage =====================
+// One pop-up per order: ✓ Done · ⇄ With the client · ⏳ Pending — with whom · ⚠ Unassigned. Nothing else.
+// Assign / Reassign right there: the change goes to the ONE place the owner is kept (the document's owner, the contract's purchase
+// owner, or the card), so the board, My Day, Document Control and Order Status all show it. Rights: the head of that line's
+// department, or a Super Admin. A reassign rings a bell to the person who had it. Each line takes a note (typed or 🎤 spoken),
+// kept with the date and who wrote it; the last note shows as a badge under the box. Needs structure_insights_2026-12-01.sql.
+const INSG_SQL = "structure_insights_2026-12-01.sql";
+const INS_LOT_STEPS = [
+  ["dc","DC & packing slip","production_manager","Production", l=>l.stores_done_at, l=>l.stores_done_by],
+  ["qc","QC clearance","qc","QC", l=>l.qc_at, l=>l.qc_by],
+  ["acc","Despatch clearance (Accounts)","accounts","Accounts", (l,dc)=> dc && /approved|despatched/i.test(dc.status||"") ? (dc.approved_at||dc.updated_at||l.clear_req_at||true) : null, (l,dc)=>(dc&&dc.approved_by)||""],
+  ["dsp","Despatched","stores","Stores", l=>l.shipped_at, l=>l.shipped_by],
+  ["pay","Payment received","accounts","Accounts", l=>l.paid_at, l=>l.paid_by] ];
+const INS_STAGE_POST = { so:["oa","OA"], doc:["doc_controller","Document Control"], ph:["doc_controller","Document Control"], wo:["technical_head","Design & Estimation"], bom:["technical_head","Design & Estimation"],
+  pbm:["purchase_manager","Purchase"], pbe:["purchase_manager","Purchase"], pba:["managing_director","Management"], pr:["purchase_manager","Purchase"], pur:["purchase_manager","Purchase"], ps:["purchase_manager","Purchase"],
+  c1:["production_manager","Production"], c2:["production_manager","Production"], c3:["qc","QC"], c4:["accounts","Accounts"], c5:["stores","Stores"], c6:["accounts","Accounts"], hold:["managing_director","Management"] };
+const insD = (v)=> v && v!==true ? fmtDMY(String(v).slice(0,10)) : "";
+const insChunk = (a,n)=>{ const o=[]; for(let i=0;i<a.length;i+=n) o.push(a.slice(i,i+n)); return o; };
+async function insgLoad(cns){
+  cns = Array.from(new Set((cns||[]).map(String).filter(Boolean)));
+  const X = { cns, M:null, docs:[], cards:[], lots:[], dcs:new Map(), moves:new Map(), owners:new Map(), notes:new Map(), notesMissing:false };
+  try{ X.M = await ospLoad(); }catch(e){ X.M = null; }
+  try{ const d = await docBoardLoad(); X.docs = ((d && d.items)||[]).filter(it=>cns.includes(String(it.ct))); }catch(e){}
+  try{ await loadPostPeople(true); }catch(e){}
+  try{ X.emps = await fetchAll("employee_tbl","employee_name,department,status"); }catch(e){ X.emps = []; }
+  for(const part of insChunk(cns,120)){
+    const inL = part.map(c=>'"'+c+'"').join(",");
+    try{ const r = await sb.from("task_tbl").select("id,title,assignee,status,due_date,labels,ref,doc_id,doc_request_id,doc_contract,chase_letter_id,department,created_at,parent_id")
+        .neq("status","done").or("ref.in.("+inL+"),doc_contract.in.("+inL+")").limit(5000); X.cards = X.cards.concat(r.data||[]); }catch(e){}
+    try{ const r = await sb.from("so_lot_tbl").select("*").in("contract_number",part).limit(5000); X.lots = X.lots.concat((r.data||[]).filter(l=>l.status!=="Returned")); }catch(e){}
+    try{ const r = await sb.from("order_stage_move_tbl").select("contract_number,to_k,by_name,at").in("contract_number",part).order("at",{ascending:false}).limit(5000);
+      (r.data||[]).forEach(m=>{ const k = String(m.contract_number); if(!X.moves.has(k)) X.moves.set(k, []); X.moves.get(k).push(m); }); }catch(e){}
+    try{ const r = await sb.from("contract_owner_tbl").select("contract_number,purchase_owner,qc_owner").in("contract_number",part); (r.data||[]).forEach(o=>X.owners.set(String(o.contract_number), o)); }catch(e){}
+    try{ const r = await sb.from("insight_note_tbl").select("*").in("contract_number",part).order("at",{ascending:false}).limit(5000);
+      if(r.error){ if(/insight_note_tbl|relation|schema cache/i.test(r.error.message||"")) X.notesMissing = true; }
+      else (r.data||[]).forEach(n=>{ const k = String(n.contract_number)+"|"+n.line_key; if(!X.notes.has(k)) X.notes.set(k, []); X.notes.get(k).push(n); }); }catch(e){}
+  }
+  const dcIds = Array.from(new Set(X.lots.map(l=>l.dc_id).filter(Boolean)));
+  for(const part of insChunk(dcIds,150)){ try{ const r = await sb.from("dc_tbl").select("*").in("id",part); (r.data||[]).forEach(d=>X.dcs.set(String(d.id), d)); }catch(e){} }
+  return X;
+}
+// the lines of one order at one stage
+function insLines(cn, k, X){
+  cn = String(cn); const M = X.M || { so:new Map(), reg:new Map(), pb:new Map(), pr:new Map(), oh:new Map(), facAt:new Map() };
+  const so = M.so.get(cn)||null, reg = M.reg.get(cn)||null;
+  let x = null; try{ x = X.M ? ospStage(cn, X.M) : null; }catch(e){}
+  const L = []; const ph = (p)=> (postHolders(p)||[]).filter(Boolean);
+  const cards = X.cards.filter(t=>String(t.ref)===cn || String(t.doc_contract)===cn);
+  const stg = (key)=> cards.filter(t=>(t.labels||[]).includes("STG:"+key) || (t.labels||[]).includes("INS:"+key));
+  const used = new Set();
+  const step = (key, name, done, by, at, post, dept, extra)=>{
+    if(done){ L.push({ key, name, st:"done", by:by||"", at:at&&at!==true?at:null }); return; }
+    const cs = stg(key); cs.forEach(c=>used.add(c.id));
+    if(cs.length){ cs.forEach(c=>L.push({ key, name, st:c.assignee?"pend":"un", who:c.assignee||"", due:c.due_date, cardId:c.id, post, dept, kind:"card", ...(extra||{}) })); return; }
+    const hs = post ? ph(post) : [];
+    L.push({ key, name, st:hs.length?"pend":"un", who:hs.join(" / "), byPost:!!hs.length, post, dept, kind:"stg", ...(extra||{}) }); };
+  const po = INS_STAGE_POST[k] || [null,""];
+  if(k==="so"){
+    step("so", "OA made", !!so, so && so.created_by, so && so.created_at, "oa", "Sales");
+    step("ct", "Commercial terms approved", !!(so && so.commercial_approved_by), so && so.commercial_approved_by, so && so.commercial_approved_at, "accounts", "Accounts");
+    step("so_sent", "OA sent to the client", !!(so && !soBeforeOa(so.status)), "", so && so.oa_issued_on, "oa", "Sales");
+  }
+  if(["doc","ph","wo"].includes(k)){
+    X.docs.filter(it=>String(it.ct)===cn && it.list!=="confirm").forEach(it=>{
+      const name = it.name+(it.no?" ("+it.no+")":""); const key = "doc:"+(it.doc?"d"+it.doc.id:"r"+(it.req&&it.req.id));
+      const base = { key, name, sub:it.status||"", post:"doc_controller", dept:"Document Control", kind:"doc", docId:it.doc?it.doc.id:null, reqId:it.req?it.req.id:null, cardId:it.openTask?it.openTask.id:null };
+      if(it.openTask) used.add(it.openTask.id);
+      if(it.needsUs){ const w = (it.openTask && it.openTask.assignee) || it.owner || ""; L.push({ ...base, st:w?"pend":"un", who:w, due:it.openTask && it.openTask.due_date, late:it.late }); }
+      else if(it.waitingClient || it.list==="client") L.push({ ...base, st:"client", at:it.since, chase:it.chaseDate });
+      else L.push({ ...base, st:"done", by:(it.last && it.last.changed_by)||"", at:it.last && it.last.changed_at }); });
+    if(k==="wo") step("wo", "Release the W/O", false, "", null, "technical_head", "Design & Estimation");
+  }
+  if(k==="bom") step("bom", "Production BOM made & approved", !!(x && x.plan), "", x && x.plan && x.plan.prod_bom_approved_at, "technical_head", "Design & Estimation");
+  if(["pbm","pbe","pba","pr"].includes(k)){
+    const pb = (M.pb && M.pb.get(cn)) || null; const own = (X.owners.get(cn)||{}).purchase_owner || (pb && pb.owner) || "";
+    const made = !!(pb && pb.presented_at), endo = !!(pb && pb.endorsed_at), appr = !!(pb && pb.status==="approved");
+    if(made) L.push({ key:"pbm", name:"Purchase BOM made & presented", st:"done", by:pb.owner||"", at:pb.presented_at });
+    else L.push({ key:"pbm", name:"Purchase BOM made & presented", st:own?"pend":"un", who:own, post:"purchase_manager", dept:"Purchase", kind:"powner" });
+    if(made) step("pbe", "Endorsed by the Purchase Manager", endo, pb && pb.endorsed_by, pb && pb.endorsed_at, "purchase_manager", "Purchase");
+    if(made && endo) step("pba", "Approved by the MD", appr, pb && pb.approved_by, pb && pb.approved_at, "managing_director", "Management");
+    if(k==="pr"){ const pr = (M.pr && M.pr.get(cn)) || null;
+      if(pr && pr.released_at) L.push({ key:"pr", name:"PR released", st:"done", by:pr.released_by, at:pr.released_at });
+      else L.push({ key:"pr", name:"PR released", st:own?"pend":"un", who:own, post:"purchase_manager", dept:"Purchase", kind:"powner" }); }
+  }
+  if(["pur","ps"].includes(k) && x){
+    const own = (X.owners.get(cn)||{}).purchase_owner || ""; const at = (M.facAt && M.facAt.get(cn)) || new Map();
+    (x.forms||[]).forEach(f=>{ if(x.fac && x.fac.has(f)) L.push({ key:"form:"+f, name:f+" — in", st:"done", at:at.get(f) });
+      else L.push({ key:"form:"+f, name:f+" — to buy / receive", st:own?"pend":"un", who:own, post:"purchase_manager", dept:"Purchase", kind:"powner" }); });
+  }
+  if(/^c\d$/.test(k)){
+    const lots = X.lots.filter(l=>String(l.contract_number)===cn).sort((a,b)=>(Number(a.lot_no)||0)-(Number(b.lot_no)||0));
+    lots.forEach(l=>{ const dc = l.dc_id ? X.dcs.get(String(l.dc_id)) : null; const pre = lots.length>1 ? "Lot "+(l.lot_no||"")+" — " : "";
+      let open = false;   // only up to this lot's next step — later steps are not pending yet
+      INS_LOT_STEPS.forEach(([sk,label,post,dept,isDone,doneBy])=>{ if(open || (sk==="pay" && k!=="c6")) return;
+        const d = isDone(l, dc); step(sk+":"+l.id, pre+label, !!d, doneBy(l, dc), d, post, dept); if(!d) open = true; }); });
+    if(!lots.length) step(k, (OBS_LABEL[k]||k).replace(/^[^A-Za-z]+/,""), false, "", null, po[0], po[1]);
+  }
+  if(k==="hold"){ const oh = (M.oh && M.oh.get(cn)) || null; step("hold", "Release the hold"+(oh?" — "+(oh.reason_label||""):""), false, "", null, "managing_director", "Management"); }
+  // every other open card on this order
+  cards.filter(t=>!used.has(t.id) && !t.parent_id && !t.chase_letter_id && !String(t.ref||"").startsWith("INTEG:") && !(t.labels||[]).some(l=>/^(STG|INS):/.test(l))).slice(0,25)
+    .forEach(t=>L.push({ key:"card:"+t.id, name:t.title, st:t.assignee?"pend":"un", who:t.assignee||"", due:t.due_date, cardId:t.id, kind:"card", dept:t.department||po[1], post:null, other:true }));
+  L.forEach(l=>{ if(l.st==="pend" && l.due && String(l.due).slice(0,10) < toISODate(new Date())) l.late = true; });
+  // facts
+  const mv = (X.moves.get(cn)||[]).find(m=>m.to_k===k) || null;
+  // 2026-12-01T08:00:00Z: stages the app works out itself are not logged as moves — take the date the order came in from its data
+  const stR = (M.st && M.st.get(cn)) || {}, pbR = (M.pb && M.pb.get(cn)) || null, prR = (M.pr && M.pr.get(cn)) || null, ohR = (M.oh && M.oh.get(cn)) || null;
+  const lotR = X.lots.filter(l=>String(l.contract_number)===cn && !l.paid_at).sort((a,b)=>String(b.created_at||"").localeCompare(String(a.created_at||"")))[0] || null;
+  const oaOut = so && (so.oa_issued_on || so.commercial_approved_at || so.created_at);
+  const since = (mv && mv.at) || ({ so: reg && reg.created_at, doc: oaOut, ph: oaOut, wo: oaOut, bom: so && so.go_ahead_at, pbm: x && x.plan && (x.plan.prod_bom_approved_at || x.plan.created_at),
+    pbe: pbR && pbR.presented_at, pba: pbR && pbR.endorsed_at, pr: pbR && pbR.approved_at, pur: stR.pr_released_at || (prR && prR.released_at), ps: stR.prod_started_at,
+    c1: stR.prod_started_at, c2: lotR && lotR.ready_at, c3: lotR && lotR.stores_done_at, c4: lotR && lotR.qc_at, c5: lotR && lotR.clear_req_at, c6: lotR && lotR.shipped_at, hold: ohR && ohR.held_at })[k] || null;
+  const days = since ? Math.max(0, Math.round((Date.now()-new Date(since).getTime())/864e5)) : null;
+  const why = insWhy(k, x, so, pbR, ohR, lotR);
+  const col = (typeof OSP_COLS!=="undefined" ? OSP_COLS.find(c=>c.k===k) : null); const allow = col && col.days ? col.days : null;
+  const facts = { po: reg ? (reg.po_date || reg.po_date_text || "") : "", poNo: reg ? (reg.po_no||"") : "", oa: so && so.created_at, days, allow, movedBy: mv ? mv.by_name : "", movedAt: mv ? mv.at : null,
+    hold: (M.oh && M.oh.get(cn)) || null, why, gate: (k==="wo"||k==="doc") && X.M ? (()=>{ try{ return ospGateTxt(ospDocs(cn, X.M).fh); }catch(e){ return ""; } })() : "" };
+  return { lines:L, facts };
+}
+// one line: why the order sits at this stage (the stage is worked out from the data — when it looks wrong, this says which data)
+function insWhy(k, x, so, pb, oh, lot){
+  try{
+    if(k==="so") return "OA "+(x && x.soStuck ? String(ospSoStuckTxt(x)).toLowerCase() : so ? "not marked sent" : "not made yet");
+    if(k==="doc") return "Client approval awaited on a document that holds the W/O (GAD / ITP, or a Full Hold document)";
+    if(k==="ph") return "The client has put a document on Production Hold";
+    if(k==="wo") return "Documents are through; the W/O is not released yet";
+    if(k==="bom") return "W/O released; no Production BOM / procurement plan yet";
+    if(k==="pbm") return pb ? "Purchase BOM is "+((typeof PB_ST!=="undefined" && PB_ST[pb.status]) || pb.status)+" — not presented yet" : "No Purchase BOM yet";
+    if(k==="pbe") return "Purchase BOM presented — not endorsed by the Purchase Manager";
+    if(k==="pba") return "Purchase BOM endorsed — not approved by the MD";
+    if(k==="pr") return "Purchase BOM approved — PR not released";
+    if(k==="pur") return x ? (x.facN||0)+" of "+((x.forms||[]).length)+" forms in ("+(x.pct||0)+"%) — start materials "+(x.sr && x.sr.ready ? "in" : "not yet in") : "Materials being bought";
+    if(k==="ps") return x ? (x.pct||0)+"% of materials in — production started on the start materials" : "Balance materials awaited";
+    if(k==="c1") return "Production in progress — no lot ready yet";
+    if(k==="c2") return "A lot is ready — DC & packing slip not made";
+    if(k==="c3") return "DC made — QC clearance pending";
+    if(k==="c4") return "QC cleared — despatch clearance from Accounts pending";
+    if(k==="c5") return "Cleared — not despatched yet";
+    if(k==="c6") return "Despatched — payment not received"+(lot && lot.due_date ? " (due "+fmtDMY(String(lot.due_date).slice(0,10))+")" : "");
+    if(k==="hold") return "On hold"+(oh ? " — "+(oh.reason_label||"")+(oh.note?": "+oh.note:"") : "");
+  }catch(e){}
+  return "";
+}
+function insCount(lines){ lines = (lines||[]).filter(l=>!l.other); const c = { d:0, p:0, u:0, c:0, n:lines.length, who:[] }; lines.forEach(l=>{ if(l.st==="done") c.d++; else if(l.st==="client") c.c++; else if(l.st==="un") c.u++; else { c.p++; String(l.who||"").split(" / ").forEach(w=>{ if(w && !c.who.includes(w)) c.who.push(w); }); } }); return c; }
+// assign: the one place the owner lives, then the cards follow
+async function insAssign(cn, client, line, name, me){
+  const now = new Date().toISOString(); const was = line.byPost ? "" : (line.who||"");
+  if(line.kind==="doc"){
+    if(line.docId) await sb.from("universal_documents_tbl").update({ owner:name }).eq("id",line.docId);
+    else if(line.reqId) await sb.from("document_requests_tbl").update({ owner:name }).eq("id",line.reqId);
+    if(line.cardId){ await sb.from("task_tbl").update({ assignee:name, moved_by:me, moved_at:now, moved_what:(was?"Reassigned "+was+" → ":"Assigned to ")+name+" (Orders by stage › Insights)" }).eq("id",line.cardId); await taskLog(line.cardId, me, (was?"Reassigned from "+was+" to ":"Assigned to ")+name); }
+    else { try{ await docTasksSync(await docBoardLoad(), "App"); }catch(e){} }
+  } else if(line.kind==="powner"){
+    await purOwnerSave(cn, name, me, "Assigned from Orders by stage › Insights");
+  } else if(line.cardId){
+    const { error } = await sb.from("task_tbl").update({ assignee:name, moved_by:me, moved_at:now, moved_what:(was?"Reassigned "+was+" → ":"Assigned to ")+name+" (Orders by stage › Insights)" }).eq("id",line.cardId);
+    if(error) throw new Error(error.message); await taskLog(line.cardId, me, (was?"Reassigned from "+was+" to ":"Assigned to ")+name);
+  } else {
+    let dept = line.dept || null; try{ const { data: e } = await sb.from("employee_tbl").select("department").eq("employee_name",name).limit(1).maybeSingle(); if(e && e.department) dept = e.department; }catch(e){}
+    const { error } = await sb.from("task_tbl").insert({ title:line.name+" — "+cn+(client?" "+client:""), assignee:name, department:dept, labels:["Order Status","INS:"+line.key], links:[], ref:String(cn), customer:client||null,
+      created_by:"App", status:"open", checklists:[], due_date:wdAdd(toISODate(new Date()),2), notes:"Assigned by "+me+" from Orders by stage › Insights." });
+    if(error) throw new Error(error.message);
+  }
+  try{ await notifyPeople([name], "📌 "+cn+(client?" "+client:"")+": “"+line.name+"” is now with you (assigned by "+me+").", "action", { kind:"open", open:{ contract:String(cn) } }); }catch(e){}
+  if(was && !sameName(was, name)){ try{ await notifyPeople([was], "↪ "+cn+(client?" "+client:"")+": “"+line.name+"” moved from you to "+name+" (by "+me+").", "info", { kind:"open", open:{ contract:String(cn) } }); }catch(e){} }
+}
+async function insNoteSave(cn, line, txt, me){
+  const { data, error } = await sb.from("insight_note_tbl").insert({ contract_number:String(cn), line_key:line.key, line_name:line.name, note:txt, by_name:me }).select().single();
+  if(error) throw new Error(/insight_note_tbl|relation|schema cache/i.test(error.message||"") ? "Run "+INSG_SQL+" first (both companies)." : error.message);
+  if(line.cardId){ try{ await taskLog(line.cardId, me, "Note (Orders by stage): "+txt); }catch(e){} }
+  return { ...(data||{}), at:(data && data.at) || new Date().toISOString(), by_name:(data && data.by_name) || me };
+}
+// one line: name · who · assign · note
+// a note box: type or 🎤 speak; widens when you click into it; every note is kept, the last one shows as a badge
+function InsNoteBox({ cn, lineKey, lineName, cardId, X, me, onWide, startOpen, placeholder, compactBadge }){
+  const [note,setNote] = useState(""); const [focus,setFocus] = useState(!!startOpen); const [rec,setRec] = useState(null); const [lang,setLang] = useState("en-IN");
+  const [okN,setOkN] = useState(false); const [busy,setBusy] = useState(false); const [err,setErr] = useState(""); const [, setTick] = useState(0);
+  const key = String(cn)+"|"+lineKey; const notes = (X && X.notes.get(key)) || []; const last = notes[0] || null;
+  const wide = (v)=>{ setFocus(v); onWide && onWide(v); };
+  const start = ()=>{ if(!PRV_SR){ setErr("This browser cannot take voice — use Chrome or Edge (or the 🎤 key on the phone keyboard)."); return; }
+    try{ const r = new PRV_SR(); r.lang = lang; r.interimResults = true; r.continuous = true; const base = note ? note.replace(/\s*$/," ") : "";
+      r.onresult = (e)=>{ let t = ""; for(let i=0;i<e.results.length;i++) t += e.results[i][0].transcript; setNote(base+t); setOkN(false); };
+      r.onerror = (e)=>{ setErr(e && e.error==="not-allowed" ? "The microphone is blocked — allow it for this site, then press 🎤 again." : "Voice stopped ("+((e&&e.error)||"error")+")."); setRec(null); };
+      r.onend = ()=> setRec(null); r.start(); setRec(r); setErr(""); wide(true); }catch(e){ setErr(String(e.message||e)); } };
+  const stop = ()=>{ try{ rec && rec.stop(); }catch(e){} setRec(null); };
+  const save = async()=>{ const t = note.trim(); if(!t) return; stop(); setBusy(true); setErr("");
+    try{ const row = await insNoteSave(cn, { key:lineKey, name:lineName, cardId }, t, me); X.notes.set(key, [row, ...notes]); setNote(""); setOkN(true); wide(false); setTick(x=>x+1); appToast("Note saved"); }
+    catch(e){ setErr(e.message||String(e)); } setBusy(false); };
+  const badge = last ? h("div",{"data-testid":"ins-last-note",title:notes.slice(0,8).map(n=>fmtDMY(String(n.at).slice(0,10))+" · "+(n.by_name||"")+": "+n.note).join("\n"),
+      style:{display:"inline-block",marginTop:4,fontSize:11.5,background:"#f4f2ea",border:"1px solid #e3e1d8",borderRadius:10,padding:"2px 9px",maxWidth:"100%",whiteSpace:compactBadge?"nowrap":"normal",overflow:"hidden",textOverflow:"ellipsis",verticalAlign:"top"}},
+      "📝 "+fmtDMY(String(last.at).slice(0,10))+" · "+(last.by_name||"")+": "+last.note+(notes.length>1?"  (+"+(notes.length-1)+" earlier)":"")) : null;
+  return h("div",{style:{marginTop:5}},
+    h("textarea",{"data-testid":"ins-note",value:note,rows:focus?5:1,autoFocus:!!startOpen,onFocus:()=>wide(true),onBlur:()=>{ if(!note.trim() && !rec && !startOpen) wide(false); },onChange:e=>{ setNote(e.target.value); setOkN(false); },
+      placeholder:X && X.notesMissing ? "Notes need "+INSG_SQL : (placeholder || "Note — type or 🎤 speak"), disabled:!X || X.notesMissing,
+      style:{width:"100%",boxSizing:"border-box",font:"inherit",fontSize:focus?14:12.5,padding:focus?"8px 10px":"4px 8px",border:"1px solid "+(focus?"#0f5f4a":colors.border),borderRadius:6,minHeight:focus?120:28,resize:"vertical"}}),
+    (focus || note) ? h("div",{style:{display:"flex",gap:6,alignItems:"center",flexWrap:"wrap",marginTop:4}},
+      h("button",{type:"button","data-testid":"ins-mic",onMouseDown:e=>e.preventDefault(),onClick:rec?stop:start,style:{...btnSmall,background:rec?"#c0392b":"#fff",color:rec?"#fff":colors.text}}, rec ? "■ Stop" : "🎤 Speak"),
+      h("select",{value:lang,onChange:e=>setLang(e.target.value),disabled:!!rec,style:{...inputStyle,width:140,padding:"3px 6px",fontSize:12}}, h("option",{value:"en-IN"},"English (India)"), h("option",{value:"ta-IN"},"Tamil")),
+      rec ? h("span",{style:{fontSize:12,color:"#c0392b",fontWeight:700}},"● Listening…") : null, h("span",{style:{flex:1}}),
+      h("button",{type:"button","data-testid":"ins-note-save",onMouseDown:e=>e.preventDefault(),onClick:save,disabled:!note.trim()||busy||okN,style:{...btnSmall,fontWeight:700,background:okN?"#e3f1ea":colors.dark,color:okN?"#0f5f4a":"#fff",borderColor:colors.dark}}, busy?"Saving…":okN?"✓ Saved":"Save note")) : null,
+    badge, err ? h("div",{style:{fontSize:12,color:colors.danger,marginTop:3}},err) : null);
+}
+// one line: name · who · assign · note
+function InsLine({ ln, cn, client, X, me, canAssign, onDone, onWide }){
+  const [pick,setPick] = useState(""); const [busy,setBusy] = useState(""); const [okA,setOkA] = useState(false); const [err,setErr] = useState("");
+  const opts = Array.from(new Set([...(ln.post ? (postHolders(ln.post)||[]) : []), ...(ln.dept ? insDeptPeople(X, ln.dept) : []), ...(ln.who && !ln.byPost ? [ln.who] : [])].filter(Boolean))).sort();
+  const doAssign = async()=>{ if(!pick) return; setBusy("a"); setErr(""); try{ await insAssign(cn, client, ln, pick, me); setOkA(true); appToast("“"+ln.name+"” → "+pick); onDone && onDone(); }catch(e){ setErr("Not assigned: "+(e.message||e)); } setBusy(""); };
+  const tone = { done:["#e3f1ea","#0f5f4a"], client:["#eef0f6","#3b4a7a"], pend:["#fff4d6","#854f0b"], un:["#fdecea","#a3312a"] }[ln.st];
+  const meta = ln.st==="done" ? [ln.by, insD(ln.at)].filter(Boolean).join(" · ")
+    : ln.st==="client" ? "sent "+insD(ln.at)+(ln.chase?" · next chase "+fmtDMY(ln.chase):"")
+    : ln.st==="un" ? "" : (ln.byPost ? "with the post: " : "")+ln.who+(ln.due?" · due "+insD(ln.due):"");
+  return h("div",{"data-testid":"ins-line",style:{borderTop:"1px solid #eeece4",padding:"7px 10px"}},
+    h("div",{style:{display:"flex",gap:8,alignItems:"baseline",flexWrap:"wrap"}},
+      h("span",{style:{fontSize:13,fontWeight:600}},ln.name),
+      ln.sub ? h("span",{style:{fontSize:11.5,color:colors.muted}},ln.sub) : null,
+      ln.late ? h("span",{style:{fontSize:11,fontWeight:700,borderRadius:9,padding:"0 7px",background:"#fdecea",color:"#a3312a"}},"late") : null),
+    meta ? h("div",{style:{fontSize:12,color:colors.muted,marginTop:1}}, ln.st==="pend" && !ln.byPost ? h("b",{style:{color:tone[1]}},ln.who) : null, ln.st==="pend" && !ln.byPost ? meta.slice(String(ln.who).length) : meta) : null,
+    (ln.st==="pend" || ln.st==="un") ? h("div",{style:{display:"flex",gap:6,alignItems:"center",flexWrap:"wrap",marginTop:5}},
+      canAssign(ln) ? h(React.Fragment,null,
+        h("select",{"data-testid":"ins-pick",value:pick,onChange:e=>{ setPick(e.target.value); setOkA(false); },style:{...inputStyle,width:200,padding:"4px 6px",fontSize:12.5}},
+          h("option",{value:""}, ln.st==="un"||ln.byPost ? "Assign to…" : "Reassign to…"), opts.map(p=>h("option",{key:p,value:p},p))),
+        h("button",{"data-testid":"ins-assign",onClick:doAssign,disabled:!pick||busy==="a"||okA||(!ln.byPost && sameName(pick, ln.who)),style:{...btnSmall,fontWeight:700,background:okA?"#e3f1ea":"#fff",color:okA?"#0f5f4a":colors.text}}, busy==="a" ? "Assigning…" : okA ? "✓ Assigned" : "Assign"))
+      : h("span",{style:{fontSize:11.5,color:colors.mutedLight}},"Assigning: the head of "+(ln.dept||"the department")+" or a Super Admin")) : null,
+    h(InsNoteBox,{ cn, lineKey:ln.key, lineName:ln.name, cardId:ln.cardId, X, me, onWide, placeholder:"Note on this line — type or 🎤 speak" }),
+    err ? h("div",{style:{fontSize:12,color:colors.danger,marginTop:3}},err) : null);
+}
+function insDeptPeople(X, dept){ const m = (typeof DEPT_HEAD_POST!=="undefined" ? DEPT_HEAD_POST : []).find(([r])=>r.test(String(dept||""))); const re = m ? m[0] : new RegExp((String(dept||"").split(/[ &]+/)[0]||"^$").replace(/[.*+?^${}()|[\]\\]/g,"\\$&"),"i"); return ((X.emps)||[]).filter(e=>re.test(e.department||"") && !/inactive|left|relieved|resigned/i.test(e.status||"")).map(e=>e.employee_name); }
+function InsightsModal({ row, k, label, X, user, me, onClose, onChanged }){
+  const [tick,setTick] = useState(0); const [wide,setWide] = useState(false);   // a note in focus: the lists stack, full width
+  const [chk,setChk] = useState(null); const [chkBusy,setChkBusy] = useState(false); const [showOther,setShowOther] = useState(false);
+  const R = useMemo(()=>insLines(row.cn, k, X), [row.cn, k, X, tick]);
+  const c = insCount(R.lines); const f = R.facts; const others = R.lines.filter(l=>l.other);
+  const canAssign = (ln)=> !!user && (user.role==="super_admin" || isDeptHead(user, me, ln.dept) || (ln.post && isDeptHead(user, me, (INS_STAGE_POST[k]||[])[1])));
+  const canCheck = !!user && (user.role==="super_admin" || isDeptHead(user, me, (INS_STAGE_POST[k]||[])[1]));
+  const late = f.allow && f.days!=null && f.days > f.allow;
+  const runCheck = async()=>{ setChkBusy(true);
+    try{ const { data, error } = await sb.rpc("integrity_check_contract",{ p_cn:String(row.cn), p_by:me||"Check this order" });
+      if(error) throw new Error(/integrity_check_contract|function|schema cache/i.test(error.message||"") ? "Run structure_check_order_2026-12-01.sql first (both companies)." : error.message);
+      const rows = Array.isArray(data) ? data : []; setChk({ at:new Date(), rows }); onChanged && await onChanged(); setTick(t=>t+1);
+      const fx = rows.filter(x=>x.action!=="flag").length, fl = rows.filter(x=>x.action==="flag").length;
+      appToast(fx||fl ? "Checked — "+fx+" fixed, "+fl+" to look at" : "Checked — all in order"); }
+    catch(e){ setChk({ at:new Date(), err:e.message||String(e), rows:[] }); }
+    setChkBusy(false); };
+  const col = (key, title, tone, st)=>{ const ls = R.lines.filter(l=>l.st===st && !l.other); if(st==="client" && !ls.length) return null;
+    return h("div",{key,"data-testid":"ins-col-"+st,style:{border:"1px solid #e3e1d8",borderRadius:8,overflow:"hidden",minWidth:0}},
+      h("div",{style:{display:"flex",justifyContent:"space-between",padding:"7px 10px",background:tone[0],color:tone[1],fontWeight:700,fontSize:13.5}}, h("span",null,title), h("span",null,ls.length)),
+      ls.length ? ls.map(ln=>h(InsLine,{key:ln.key+"|"+(ln.cardId||""),ln,cn:row.cn,client:row.client,X,me,canAssign,onWide:setWide,onDone:async()=>{ onChanged && await onChanged(); setTick(t=>t+1); }}))
+                : h("div",{style:{padding:"8px 10px",fontSize:12.5,color:colors.muted}},"None")); };
+  useEffect(()=>{ const kd = (e)=>{ if(e.key==="Escape") onClose(); }; window.addEventListener("keydown",kd); return ()=>window.removeEventListener("keydown",kd); },[]);
+  const band = (bg, fg, txt, tid)=> h("div",{"data-testid":tid,style:{margin:"10px 18px 0",padding:"7px 12px",borderRadius:8,background:bg,color:fg,fontWeight:700,fontSize:13}},txt);
+  const chkDone = chk && !chk.err && Date.now()-chk.at.getTime() < 60000;
+  return h("div",{"data-testid":"ins-modal",onClick:e=>{ if(e.target===e.currentTarget) onClose(); },style:{position:"fixed",inset:0,background:"rgba(20,22,18,.5)",zIndex:2600,display:"flex",alignItems:"flex-start",justifyContent:"center",padding:"30px 12px",overflowY:"auto"}},
+    h("div",{style:{background:"#fff",borderRadius:12,width:1040,maxWidth:"100%",boxShadow:"0 14px 44px rgba(0,0,0,.35)"}},
+      h("div",{style:{background:"#0f5f4a",color:"#fff",padding:"12px 18px",borderRadius:"12px 12px 0 0",display:"flex",gap:12,alignItems:"flex-start",flexWrap:"wrap"}},
+        h("div",{style:{flex:1,minWidth:240}}, h("div",{style:{fontSize:18,fontWeight:700}}, row.cn+" — "+(row.client||"")), h("div",{style:{fontSize:13,opacity:.92}}, label)),
+        canCheck ? h("button",{"data-testid":"ins-check",onClick:runCheck,disabled:chkBusy||chkDone,title:"Run the night check's rules for this order now: fixes what is safe (logged, can be put back) and lists what needs a person",
+          style:{...btnSmall,background:chkDone?"#e3f1ea":"#fff",color:"#0f5f4a",borderColor:"#fff",fontWeight:700}}, chkBusy ? "Checking…" : chkDone ? "✓ Checked" : "🩺 Check this order") : null),
+      h("div",{style:{display:"flex",flexWrap:"wrap",gap:"4px 16px",padding:"9px 18px",borderBottom:"1px solid #eeece4",fontSize:13}},
+        [["PO received", (f.po?insD(f.po)||f.po:"—")+(f.poNo?" · "+f.poNo:"")], ["OA", f.oa?insD(f.oa):"—"], ["Delivery due", row.due||"—"],
+         ["In stage", f.days==null ? "—" : f.days+" days"+(f.allow?" of "+f.allow:"")], ["Moved here", f.movedAt ? (f.movedBy||"")+" · "+insD(f.movedAt) : "—"]]
+          .map(([a,b])=>h("span",{key:a},h("span",{style:{color:colors.muted}},a+" "),h("b",null,b)))),
+      f.why ? h("div",{"data-testid":"ins-why",style:{margin:"10px 18px 0",fontSize:13}}, h("span",{style:{color:colors.muted}},"Why it is here: "), h("b",null,f.why), f.gate ? h("span",{style:{color:colors.muted}}," · "+f.gate) : null) : null,
+      late ? band("#fdecea","#a3312a","Late: "+(f.days-f.allow)+" days over the "+f.allow+" allowed.","ins-late") : null,
+      f.hold ? band("#fff4d6","#854f0b","On hold — "+(f.hold.reason_label||"")+(f.hold.note?": "+f.hold.note:"")+(f.hold.held_at?" · since "+insD(f.hold.held_at):""),"ins-hold") : null,
+      !c.p && !c.u && !c.c ? band("#eef0f6","#3b4a7a","Nothing pending at this stage — this order should move to the next stage.","ins-nothing") : null,
+      chk ? h("div",{"data-testid":"ins-check-result",style:{margin:"10px 18px 0",border:"1px solid #cfe9d8",borderRadius:8,background:"#f6fbf8",padding:"8px 12px",fontSize:12.5}},
+        chk.err ? h("span",{style:{color:colors.danger}},chk.err)
+        : !chk.rows.length ? h("b",{style:{color:"#0f5f4a"}},"🩺 All in order — nothing to fix on "+row.cn+".")
+        : h(React.Fragment,null, h("b",null,"🩺 Check this order: "+chk.rows.filter(x=>x.action!=="flag").length+" fixed, "+chk.rows.filter(x=>x.action==="flag").length+" to look at"),
+            chk.rows.map(x=>h("div",{key:x.log_id,style:{marginTop:3}}, h("span",{style:{fontWeight:700,color:x.action==="flag"?"#a3312a":"#0f5f4a"}}, x.action==="flag"?"⚠ look at · ":"✓ fixed · "), x.detail)),
+            h("div",{style:{color:colors.muted,marginTop:4}},"Every fix is in Admin › Logs › Integrity Log, with Put back."))) : null,
+      h("div",{style:{padding:"10px 18px 0"}}, h("div",{style:{fontSize:12.5,fontWeight:700}},"Order note"),
+        h(InsNoteBox,{ cn:row.cn, lineKey:"order", lineName:"Order note", X, me, onWide:setWide, placeholder:"Note on this order — type or 🎤 speak (also shows under the contract number)" })),
+      h("div",{style:{display:"grid",gridTemplateColumns:wide?"minmax(0,1fr)":"repeat(auto-fit,minmax(300px,1fr))",gap:12,padding:"12px 18px"}},
+        col("d","✓ Done",["#e3f1ea","#0f5f4a"],"done"), col("c","⇄ With the client",["#eef0f6","#3b4a7a"],"client"),
+        col("p","⏳ Pending — with",["#fff4d6","#854f0b"],"pend"), col("u","⚠ Unassigned",["#fdecea","#a3312a"],"un")),
+      others.length ? h("div",{style:{padding:"0 18px 12px"}},
+        h("button",{"data-testid":"ins-other-toggle",onClick:()=>setShowOther(v=>!v),style:{...btnSmall,fontWeight:700}}, (showOther?"▾ ":"▸ ")+"Other open cards on this order ("+others.length+")"),
+        showOther ? h("div",{style:{border:"1px solid #e3e1d8",borderRadius:8,marginTop:6}}, others.map(ln=>h(InsLine,{key:ln.key,ln,cn:row.cn,client:row.client,X,me,canAssign,onWide:setWide,onDone:async()=>{ onChanged && await onChanged(); setTick(t=>t+1); }}))) : null) : null,
+      h("div",{style:{display:"flex",gap:8,alignItems:"center",padding:"10px 18px",borderTop:"1px solid #eeece4"}},
+        h("span",{style:{fontSize:12,color:colors.muted,marginRight:"auto"}},"Done ↩ returns to “"+label+"”, row "+row.cn+"."),
+        h("button",{"data-testid":"ins-done",onClick:onClose,style:{...btnSmall,background:"#0f5f4a",color:"#fff",borderColor:"#0f5f4a",fontWeight:700,padding:"7px 18px"}},"Done ↩"))));
+}
+
 function OrdersByStageScreen({ user }){
   const [D,setD] = useState(null); const [err,setErr] = useState(""); const [cur,setCur] = useState("so");
+  const [X,setX] = useState(null); const [ins,setIns] = useState(null); const [flash,setFlash] = useState(null); const [me,setMe] = useState("");   // 2026-12-01T06:00:00Z: 💡 Insights
+  const [noteCn,setNoteCn] = useState(null);   // 2026-12-01T08:00:00Z: the order note, right on the row
+  const insReload = async(G)=>{ try{ const cns = []; (G||D||new Map()).forEach(g=>g.rows.forEach(r=>cns.push(r.cn))); setX(await insgLoad(cns)); }catch(e){ console.warn("insights", e); } };
+  useEffect(()=>{ (async()=>{ setMe((await despMe(user).catch(()=>"")) || user?.employee_name || user?.username || ""); })(); },[]);
+  useEffect(()=>{ if(!flash) return; const el = document.getElementById("obs-row-"+flash); if(el){ try{ el.scrollIntoView({block:"center",behavior:"smooth"}); }catch(e){} }
+    const t = setTimeout(()=>setFlash(null), 2600); return ()=>clearTimeout(t); },[flash]);
   useEffect(()=>{ (async()=>{ try{
       const O = await omLoad();
       const sos = await fetchPaged(()=>sb.from("sale_order_tbl").select("contract_number,quote_reference_number,created_at"));
@@ -72886,14 +73520,18 @@ function OrdersByStageScreen({ user }){
       G.forEach(g=>g.rows.sort((a,b)=>String(b.cn).localeCompare(String(a.cn))));
       try{ await loadPostPeople(); for(const g of G.values()){ const col = OSP_COLS.find(c=>c.k===g.k);   // 2026-11-26T18:00:00Z: who holds the next step, today
           g.with = col ? (await ospNames(col)).join(", ") : (OBS_POSTS[g.k]||[]).flatMap(k=>postHolders(k)).join(", "); } }catch(e){}
-      setD(G);
+      setD(G); insReload(G);
     }catch(e){ setErr(e.message||String(e)); } })(); },[]);
   const keys = D ? [...OBS_ORDER.filter(k=>k!=="c8" && k!=="c9" || D.has(k)), ...Array.from(D.keys()).filter(k=>!OBS_ORDER.includes(k))] : OBS_ORDER.filter(k=>k!=="c8"&&k!=="c9");
   const labelOf = (k)=> (D && D.get(k) && D.get(k).label) || OBS_LABEL[k] || (k==="none" ? "Not on the board" : k);
   const rows = (D && D.get(cur) && D.get(cur).rows) || [];
+  const insOf = (r)=>{ if(!X) return null; if(!r._ins || r._insX!==X){ try{ const R = insLines(r.cn, cur, X); r._ins = { ...R, c:insCount(R.lines) }; r._insX = X; }catch(e){ r._ins = null; } } return r._ins; };
   const cols = [ { label:"Contract", get:r=>r.cn, w:10 }, { label:"Client", get:r=>r.client, w:34 }, { label:"Quote", get:r=>r.qn, w:16 }, { label:"OA date", get:r=>r.oa?fmtDMY(r.oa):"", w:11 },
     { label:"Value (basic)", get:r=>obsMoney(r.ccy, r.val)+(r.approx?" ≈":"")+(r.part?" (balance)":""), right:true, w:18 }, { label:"Delivery due", get:r=>r.due||"", w:20 },
-    { label:"Next step with", get:r=>(D && D.get(cur) && D.get(cur).with)||"—", w:26 } ];   // 2026-11-26T18:00:00Z
+    { label:"In stage", get:r=>{ const I = insOf(r); return I && I.facts.days!=null ? I.facts.days+(I.facts.allow?" / "+I.facts.allow:"")+" d" : ""; }, w:10 },
+    { label:"Done", get:r=>{ const I = insOf(r); return I ? I.c.d+"/"+I.c.n : ""; }, w:8 },
+    { label:"Pending with", get:r=>{ const I = insOf(r); return I ? (I.c.who.join(", ") || (I.c.c ? "with the client" : "—")) : ((D && D.get(cur) && D.get(cur).with)||"—"); }, w:30 },
+    { label:"Unassigned", get:r=>{ const I = insOf(r); return I && I.c.u ? String(I.c.u) : ""; }, w:10 } ];   // 2026-12-01T06:00:00Z (was "Next step with")
   const title = "Orders by stage — "+labelOf(cur);
   const sub = rows.length+" orders · "+obsTotals(rows)+" · "+fmtDMY(ohToday());
   const outRows = [...rows, { _t:{ _k:"grand", Contract:"Total", Client:rows.length+" orders", "Value (basic)":obsTotals(rows) } }];
@@ -72914,11 +73552,28 @@ function OrdersByStageScreen({ user }){
             h("button",{"data-testid":"obs-pdf",disabled:!rows.length,onClick:()=>omPdf(title, sub, cols, outRows, fileBase),style:{...btnSmall,marginLeft:6}},"PDF"))),
         !rows.length ? h("div",{style:{padding:"12px",color:colors.muted}},"No orders at this stage.") :
         h("table",{style:{borderCollapse:"collapse",width:"100%"}},
-          h("thead",null,h("tr",null, cols.map(c=>h("th",{key:c.label,style:{...th,textAlign:c.right?"right":"left"}},c.label)))),
-          h("tbody",null, rows.map(r=>h("tr",{key:r.cn},
-              h("td",{style:{...td,fontWeight:700}},h(QtRef,{q:r.cn})), h("td",{style:td},r.client), h("td",{style:td},r.qn), h("td",{style:td},r.oa?fmtDMY(r.oa):""),
-              h("td",{style:{...td,textAlign:"right",whiteSpace:"nowrap"}},cols[4].get(r)), h("td",{style:{...td,color:r.late?"#a3312a":"inherit"}},r.due||""))),
-            h("tr",null, h("td",{colSpan:4,style:{...td,fontWeight:700}},"Total"), h("td",{style:{...td,textAlign:"right",fontWeight:700,whiteSpace:"nowrap"}},obsTotals(rows)), h("td",{style:td},"")))))));
+          h("thead",null,h("tr",null, cols.map(c=>h("th",{key:c.label,style:{...th,textAlign:c.right?"right":"left"}},c.label)), h("th",{style:th},""))),
+          h("tbody",null, rows.map(r=>{ const I = insOf(r); const lateS = I && I.facts.allow && I.facts.days!=null && I.facts.days>I.facts.allow;
+              const on = X ? (X.notes.get(String(r.cn)+"|order")||[]) : []; const lastN = on[0] || null;
+              return h(React.Fragment,{key:r.cn}, h("tr",{id:"obs-row-"+r.cn,style:{background:flash===r.cn?"#fde68a":"transparent",transition:"background 1.2s"}},
+              h("td",{style:{...td,fontWeight:700,maxWidth:260}},h(QtRef,{q:r.cn}),
+                h("div",{style:{display:"flex",gap:6,alignItems:"center",marginTop:3,fontWeight:400}},
+                  h("button",{"data-testid":"obs-note",disabled:!X,onClick:()=>setNoteCn(noteCn===r.cn?null:r.cn),title:"Order note — type or 🎤 speak",style:{...btnSmall,padding:"1px 7px",fontSize:11.5,background:noteCn===r.cn?"#0f5f4a":"#fff",color:noteCn===r.cn?"#fff":colors.text}},"📝"),
+                  lastN ? h("span",{"data-testid":"obs-last-note",title:on.slice(0,8).map(n=>fmtDMY(String(n.at).slice(0,10))+" · "+(n.by_name||"")+": "+n.note).join("\n"),onClick:()=>setNoteCn(r.cn),
+                    style:{cursor:"pointer",fontSize:11.5,background:"#f4f2ea",border:"1px solid #e3e1d8",borderRadius:10,padding:"1px 8px",whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis",maxWidth:220}},
+                    fmtDMY(String(lastN.at).slice(0,10))+" · "+(lastN.by_name||"")+": "+lastN.note) : null)), h("td",{style:td},r.client), h("td",{style:td},r.qn), h("td",{style:td},r.oa?fmtDMY(r.oa):""),
+              h("td",{style:{...td,textAlign:"right",whiteSpace:"nowrap"}},cols[4].get(r)), h("td",{style:{...td,color:r.late?"#a3312a":"inherit"}},r.due||""),
+              h("td",{style:{...td,whiteSpace:"nowrap",color:lateS?"#a3312a":"inherit",fontWeight:lateS?700:400}},cols[6].get(r)),
+              h("td",{style:{...td,whiteSpace:"nowrap"}},cols[7].get(r)),
+              h("td",{style:td},cols[8].get(r)),
+              h("td",{style:{...td,textAlign:"center"}}, I && I.c.u ? h("span",{style:{fontSize:11.5,fontWeight:700,borderRadius:9,padding:"1px 8px",background:"#fdecea",color:"#a3312a"}},I.c.u) : ""),
+              h("td",{style:td}, h("button",{"data-testid":"obs-ins",disabled:!X,onClick:()=>setIns(r),title:X?"Done · pending with whom · unassigned — assign and note right here":"Reading…",
+                style:{...btnSmall,background:"#e3f1ea",color:"#0f5f4a",borderColor:"#bfdccd",fontWeight:700,whiteSpace:"nowrap"}}, X ? "💡 Insights" : "…"))),
+              noteCn===r.cn && X ? h("tr",{"data-testid":"obs-note-row"}, h("td",{colSpan:11,style:{...td,background:"#fbfaf5"}},
+                h("div",{style:{display:"flex",gap:8,alignItems:"center"}}, h("b",{style:{fontSize:12.5}},"Order note — "+r.cn+" "+(r.client||"")), h("span",{style:{flex:1}}), h("button",{onClick:()=>setNoteCn(null),style:btnSmall},"Close")),
+                h(InsNoteBox,{ cn:r.cn, lineKey:"order", lineName:"Order note", X, me, startOpen:true, placeholder:"What was said on this order — type or 🎤 speak" }))) : null); }),
+            h("tr",null, h("td",{colSpan:4,style:{...td,fontWeight:700}},"Total"), h("td",{style:{...td,textAlign:"right",fontWeight:700,whiteSpace:"nowrap"}},obsTotals(rows)), h("td",{colSpan:6,style:td},""))))),
+      ins && X ? h(InsightsModal,{ row:ins, k:cur, label:labelOf(cur), X, user, me, onChanged:()=>insReload(), onClose:()=>{ const cn = ins.cn; setIns(null); setFlash(cn); } }) : null));
 }
 
 // ===================== 2026-11-25T04:00:00Z: 📊 Reports — the last menu in every tab =====================
@@ -72956,7 +73611,7 @@ const RPT_HOME = [
   ["reports_my_timesheet",["HR","Tasks"]], ["reports_hr_timesheet",["HR","Tasks"]], ["reports_activity",["HR","Admin","Tasks"]], ["period_reports",["HR","Tasks"]],
   // Admin (Setup for Admins without the Admin tab)
   ["reports_masters",["Admin","Setup"]], ["reports_missing_rates",["Admin","Setup"]], ["reports_audit",["Admin","Setup"]], ["bom",["Admin","Setup"]],
-  ["login_history",["Admin"]], ["audit_log",["Admin"]], ["activity_report",["Admin"]], ["delete_activity_report",["Admin"]], ["save_fails",["Admin"]],
+  ["login_history",["Admin"]], ["audit_log",["Admin"]], ["activity_report",["Admin"]], ["delete_activity_report",["Admin"]], ["save_fails",["Admin"]], ["integrity_log",["Admin"]],
 ];
 const RPT_LABEL = "📊 Reports";
 const RPT_UNDER = { om_pend:"Pending Orders – By value", om_desp:"Pending Orders – By value", om_coll:"Pending Orders – By value", om_ahead:"Pending Orders – By value", om_dash:"Pending Orders – By value" };
@@ -78487,6 +79142,7 @@ function TaskBoardScreen({ user, onOpenQuote, onStartQuote, openTaskId, onBackTo
       enqOf, quoteMade, onStartQuote, onOpenQuote, taskTypes, isAdmin, onGoToTab, onOpenGantt, user, onEnqChanged:()=>load(),   // 185f
       onCommented:(id)=>setComments(c=>({...c,[id]:(c[id]||0)+1})),   // 178
       onClose:()=>{ setOpenId(null); setNewWho(null); }, onOpen:(id)=>{ setNewWho(null); setOpenId(id); },
+      onDocSend:(t)=>{ setOpenId(null); setNewWho(null); completeCard(t); },   // 2026-12-01T06:00:00Z: a document card closes by logging the revision
       onChanged:(row, remove)=>{ setTasks(ts=> remove ? ts.filter(x=>x.id!==row.id) : ts.some(x=>x.id===row.id) ? ts.map(x=>x.id===row.id?row:x) : [...ts,row]); if(row && row.proc_plan_id && !remove) load(); } }),   // 139: a procurement card change can move its siblings
     deletedLog && h("div",{onClick:e=>{ if(e.target===e.currentTarget) setDeletedLog(null); },style:{position:"fixed",inset:0,background:"rgba(0,0,0,0.4)",zIndex:1200,display:"flex",alignItems:"flex-start",justifyContent:"center",padding:"30px 12px",overflowY:"auto"}},
       h("div",{style:{background:"#fff",borderRadius:9,width:820,maxWidth:"100%",padding:"16px 20px"}},
@@ -79062,7 +79718,7 @@ function ProcItemsPanel({ task, me, onChanged }){
           style:{...inputStyle,padding:"2px 6px",fontSize:11.5,width:140}})
         : h("span",{style:{fontSize:10.5,fontWeight:700,color:"#a3312a",background:"#fdecea",borderRadius:9,padding:"1px 8px",justifySelf:"start"}},"pending"))));
 }
-function TaskDetailModal({ taskId, tasks, emps, labels, me, who, today, defaultDept, deptOf, canApprove, canEdit, approversFor, labelColor, move, onClose, onOpen, onChanged, enqOf, quoteMade, onStartQuote, onOpenQuote, taskTypes, isAdmin, onGoToTab, onOpenGantt, boards, onCommented, user, onEnqChanged }){
+function TaskDetailModal({ taskId, tasks, emps, labels, me, who, today, defaultDept, deptOf, canApprove, canEdit, approversFor, labelColor, move, onClose, onOpen, onChanged, enqOf, quoteMade, onStartQuote, onOpenQuote, taskTypes, isAdmin, onGoToTab, onOpenGantt, boards, onCommented, user, onEnqChanged, onDocSend }){
   const [convFor,setConvFor] = useState(null); const [convTo,setConvTo] = useState(""); const [,setPostTick] = useState(0);   // 2026-11-01T08:00:00Z
   useEffect(()=>{ let on = true; loadPostPeople().then(()=>{ if(on) setPostTick(t=>t+1); }).catch(()=>{}); return ()=>{ on = false; }; },[]);
   const isNew = taskId==="new";
@@ -79476,8 +80132,8 @@ function TaskDetailModal({ taskId, tasks, emps, labels, me, who, today, defaultD
                           taskIsPile(saved) && !saved.parent_id
                             ? ((isAdmin || canApprove(saved)) && !saved.enquiry_id ? h("button",{key:"pc","data-t":"modal-pile-close",disabled:busy,onClick:()=>{ const now = new Date().toISOString(); act({status:"done",approved_by:me+TASK_CLOSED_PILE,approved_at:now,sent_at:now},"Unassigned → Closed at the review, not assigned"); },style:{...btnPrimary,padding:"7px 14px",background:"#5f625a",borderColor:"#5f625a"}},"\u2713 Close (not assigned)")
                                : h("span",{key:"pc",style:{fontSize:11.5,color:colors.muted}},saved.enquiry_id ? "Close an enquiry card in the pile with \u2713 Close on the board (Regret / Ignored / Others)." : "In the Unassigned pile \u2014 the board's approver or an Admin closes it, or hands it out."))   // 185g
-                            : h("button",{key:"c","data-t":"modal-complete",disabled:busy,onClick:()=>{ if(enq){ if(dirty){ alert("Save your changes first."); return; } const dq = doneQuoteDraft(enq, quoteMade); if(dq){ setRd("draft"); return; } } const now = new Date().toISOString(); const self = canApprove(saved); act({status:"done",approved_by:self?me:me+TASK_CLOSED_HOLDER,approved_at:now,sent_at:saved.sent_at||now}, taskStageLabel(st)+" → Completed"+(self?" (you approve it)":" by "+me+" (no approval)")); },title:"Click when the work is completed",style:{...doneBtnStyle(false),fontSize:13,padding:"6px 14px"}},DONE_LABEL),   // 242
-                          (taskIsPile(saved) && !saved.parent_id) ? null : h("button",{key:"s",disabled:busy,onClick:()=>act({status:"approval",sent_at:new Date().toISOString()},taskStageLabel(st)+" → Under Approval (sent for approval)"),style:{...btnSmall,padding:"7px 14px",fontWeight:700}},"Send for approval"),
+                            : h("button",{key:"c","data-t":"modal-complete",disabled:busy,onClick:()=>{ if((saved.doc_id || saved.doc_request_id) && !saved.chase_letter_id){ if(dirty){ alert("Save your changes first."); return; } if(onDocSend) onDocSend(saved); else alert("A document card closes when the revision is logged: Order Status › Document Control › the document › log the revision Out."); return; }   /* 2026-12-01T06:00:00Z */ if(enq){ if(dirty){ alert("Save your changes first."); return; } const dq = doneQuoteDraft(enq, quoteMade); if(dq){ setRd("draft"); return; } } const now = new Date().toISOString(); const self = canApprove(saved); act({status:"done",approved_by:self?me:me+TASK_CLOSED_HOLDER,approved_at:now,sent_at:saved.sent_at||now}, taskStageLabel(st)+" → Completed"+(self?" (you approve it)":" by "+me+" (no approval)")); },title:(saved.doc_id || saved.doc_request_id) && !saved.chase_letter_id ? "Log the revision sent to the client — the card then closes by itself" : "Click when the work is completed",style:{...doneBtnStyle(false),fontSize:13,padding:"6px 14px"}},(saved.doc_id || saved.doc_request_id) && !saved.chase_letter_id ? "📤 Log the revision sent" : DONE_LABEL),   // 242
+                          (taskIsPile(saved) && !saved.parent_id) || ((saved.doc_id || saved.doc_request_id) && !saved.chase_letter_id) ? null : h("button",{key:"s",disabled:busy,onClick:()=>act({status:"approval",sent_at:new Date().toISOString()},taskStageLabel(st)+" → Under Approval (sent for approval)"),style:{...btnSmall,padding:"7px 14px",fontWeight:700}},"Send for approval"),
                           h("span",{key:"h",style:{fontSize:11.5,color:colors.mutedLight}},"Approver: "+(ap.length?ap.join(" / "):"an Admin"))] : null) : null,
       (!isNew && saved.wait_reason) ? waitBadge(saved,true) : null,   // 135 Build 4
       !isNew ? waitOnBadge(saved,true) : null,   // 178
@@ -82521,7 +83177,7 @@ function osfOrderNodes(cn, M, E){
     const n = { k, label, s, inAt, inBy, doneAt: s==="done" ? d.at : null, doneBy: s==="done" ? d.by : "", allowed, extra:[] };
     if(s==="done"){ n.took = (inAt && d.at) ? osfWd(inAt, d.at) : null; n.delay = (allowed && n.took!=null && n.took>allowed) ? n.took-allowed : 0; }
     if(s==="now"){ n.days = inAt ? osfWd(inAt) : null; n.late = !!(allowed && n.days!=null && n.days>allowed);
-      n.holders = k==="pba" ? ((E && E.sas) || []) : ctfNames(CTF_POSTS[k]||[]);
+      n.holders = k==="pba" ? mdOrSA((E && E.sas) || []) : ctfNames(CTF_POSTS[k]||[]);
       if(x.hold){ n.s = "hold"; n.extra.push("On hold — "+(x.hold.reason_label||"")+(x.hold.note?": "+x.hold.note:"")); }
       if(k==="so") n.extra.push("Stuck at: "+ospSoStuckTxt(x));
       if(k==="doc"||k==="ph"){ try{ const dd = ospDocs(cn, M); if(dd.gateTxt) n.extra.push(dd.gateTxt); n.extra.push(dd.open.length+" of "+dd.fh.length+" Full Hold documents open"); }catch(e){} }
@@ -85480,7 +86136,7 @@ async function mfgSave0(D, card, step, p, mark, who, note){
 }
 
 // 2026-11-15T23:00:00Z: a Sl No the Technical Head marks traded (buy & sell) gets a card from the TRADE template
-async function mfgMakeTradeCard(cn, sl, who){
+async function mfgMakeTradeCard(cn, sl, who, by){   // 2026-11-30T07:00:00Z: by = "MD concurrence" from the Trade a Sl No gateway
   const T = (await mfgTemplates()).find(t=>t.code==="TRADE" && !t.archived_at);
   if(!T) throw new Error("The TRADE template is not in the masters — run structure_trade_route_2026-11-15.sql first (both companies).");
   let e = null;
@@ -85490,12 +86146,244 @@ async function mfgMakeTradeCard(cn, sl, who){
   const qty = Math.max(0,(Number(e.order_qty)||1)-(Number(e.cancelled_qty)||0)); if(!qty) throw new Error("Sl No "+sl+" is cancelled.");
   const row = { contract_number:String(cn), item_sl_no:Number(sl), model:e.model||null, item:null, description:e.description||null, template_code:"TRADE", template_rev:T.rev||1, qty,
     steps:mfgResolve(T, {}, false, false), blocks:{}, element_only:false, created_by:(who&&who.me)||null,
-    note:"Traded (buy & sell) — marked by "+((who&&who.me)||"")+" (Technical Head) on "+fmtDMY(mfgToday())+"." };
+    note:"Traded (buy & sell) — "+(by ? by+" ("+((who&&who.me)||"")+")" : "marked by "+((who&&who.me)||"")+" (Technical Head)")+" on "+fmtDMY(mfgToday())+"." };
   const r = await sb.from("route_card_tbl").insert(row); if(r.error) throw r.error;
   try{ await logAudit("INSERT","route_card_tbl",String(cn),"Sl No "+sl+" marked traded (buy & sell) — TRADE route card made",(who&&who.me)||"",null,null); }catch(x){}
   try{ await mfgPlanCard(cn); }catch(x){}
   return row;
 }
+// ===== 2026-11-30T07:00:00Z TRADE A SL No — the whole item bought and sold on, with the MD's concurrence =====
+// Estimation and the Production BOM stay as they are. Before the contract's Production BOM is approved, the Purchase Manager post
+// can propose that a Sl No is bought complete (proposed vendors, vendor price for the whole Sl No, delivery, why). The MD post
+// concurs or not. Concurred: the Sl No leaves the Production BOM, the Purchase BOM and the Procurement Gantt, gets its TRADE route
+// card is kept (the vendor's stages are marked on it, lightly), and is bought on a PO line that points to it — that PO is checked against the concurred value (Sl No PO value vs vendor
+// PO value). Until a vendor PO for it is released, the Purchase Manager or the MD can send it back to manufacturing.
+// The proposal lives on the OA line itself (estimates.trade) — no new table.
+const TRADE_SQL = "structure_trade_slno_2026-11-30.sql";
+const TRADE_WARN_PCT = 35;   // margin under this: red to the MD (a warning — nothing is stopped)
+const tradeIs = (l)=> /^trade:/.test(String((l && l.source)||""));
+const tradeKey = (cn, sl)=> "trade:"+String(cn)+":"+Number(sl);
+const tradeParse = (src)=>{ const m = /^trade:(.+):(\d+)$/.exec(String(src||"")); return m ? { cn:m[1], sl:Number(m[2]) } : null; };
+const tradeOf = (e)=> (e && e.trade && typeof e.trade==="object") ? e.trade : null;
+const tradeMissing = (err)=> /trade/i.test(String((err && err.message)||"")) && /column|schema/i.test(String((err && err.message)||""));
+const tradeINR = (n)=> "₹ "+Math.round(Number(n)||0).toLocaleString("en-IN");
+const tradeQty = (e)=> Math.max(0,(Number(e && e.order_qty)||1)-(Number(e && e.cancelled_qty)||0));
+// the Sl Nos of a contract concurred for trading — the Production BOM, Purchase BOM and Gantt leave these out
+async function tradeSlSet(cn){
+  try{ const { data, error } = await sb.from("estimates").select("item_sl_no,trade").eq("reference_number",String(cn)); if(error) return new Set();
+    return new Set((data||[]).filter(e=>{ const t = tradeOf(e); return t && t.status==="concurred"; }).map(e=>Number(e.item_sl_no))); }catch(e){ return new Set(); } }
+async function tradeWho(user){
+  await loadPostPeople(); let me = ""; try{ const e = await pgEmp(user); me = (e && e.employee_name) || ""; }catch(x){} me = me || user?.employee_name || user?.username || "";
+  const mdK = apprPostKeyOf("md") || "managing_director"; const sa = user?.role==="super_admin";
+  const nIn = (arr)=> (typeof nameIn==="function" ? nameIn(arr, me) : arr.includes(me));
+  return { me, sa, mdK, md: sa || nIn(postHolders(mdK)), pm: sa || nIn(postHolders("purchase_manager")), mdNames:postHolders(mdK), pmNames:postHolders("purchase_manager") }; }
+// everything the Trading panel needs for one contract
+async function tradeLoad(cn){
+  cn = String(cn);
+  const [es, ls, pl, rc, pi] = await Promise.all([
+    sb.from("estimates").select("*").eq("reference_number",cn).order("item_sl_no"),
+    sb.from("estimate_lines").select("item_sl_no,cost").eq("reference_number",cn),
+    sb.from("proc_plan_tbl").select("id,prod_bom_approved_at,prod_bom_approved_by,bom_changed_at").eq("contract_number",cn).maybeSingle(),
+    sb.from("route_card_tbl").select("id,item_sl_no,template_code").eq("contract_number",cn),
+    sb.from("po_register_items").select("po_no,sl,source,qty,rate,amount").like("source","trade:"+cn+":%") ]);
+  if(es.error){ if(tradeMissing(es.error)) return { missing:true }; throw new Error(es.error.message); }
+  if((es.data||[]).length && !("trade" in es.data[0])) return { missing:true };
+  const poNos = Array.from(new Set((pi.data||[]).map(x=>x.po_no)));
+  let heads = []; if(poNos.length){ const r = await sb.from("po_register").select("po_no,vendor_name,status,stage,approved_pm_at").in("po_no",poNos); heads = r.data||[]; }
+  const H = new Map(heads.map(p=>[p.po_no,p]));
+  const cost = new Map(); (ls.data||[]).forEach(l=>cost.set(Number(l.item_sl_no),(cost.get(Number(l.item_sl_no))||0)+(Number(l.cost)||0)));
+  const rows = (es.data||[]).map(e=>{ const sl = Number(e.item_sl_no), q = tradeQty(e); const unit = (typeof poUnitPriceInr==="function" ? poUnitPriceInr(e) : null) || 0;
+    const pos = (pi.data||[]).filter(x=>tradeParse(x.source) && tradeParse(x.source).sl===sl).map(x=>({ ...x, head:H.get(x.po_no)||{} })).filter(x=>x.head.status!=="Cancelled");
+    return { e, sl, qty:q, oa:unit*q, est:(cost.get(sl)||0)*q, t:tradeOf(e), card:(rc.data||[]).find(c=>Number(c.item_sl_no)===sl)||null, pos,
+      released: pos.filter(x=>x.head.approved_pm_at), drafts: pos.filter(x=>!x.head.approved_pm_at) }; });
+  return { cn, rows, plan:pl.data||null, bomDone: !!(pl.data && pl.data.prod_bom_approved_at) };
+}
+async function tradeSave(cn, sl, t){ const { error } = await sb.from("estimates").update({ trade:t }).eq("reference_number",String(cn)).eq("item_sl_no",Number(sl));
+  if(error){ if(tradeMissing(error)) throw new Error("Run "+TRADE_SQL+" first (both companies)."); throw new Error(error.message); } }
+const tradeHist = (t, by, what)=> [ ...((t && t.history)||[]), { at:new Date().toISOString(), by, what } ];
+async function tradePropose(D, r, f, W){
+  if(!W.pm) throw new Error("Only the Purchase Manager post ("+(W.pmNames.join(" or ")||"vacant")+") proposes trading.");
+  const mdDecided = !!(r.t && r.t.status==="to_fill");   // 2026-11-30T08:00:00Z: the MD has already decided — fill and send at any stage
+  if(D.bomDone && !mdDecided) throw new Error("The Production BOM of "+D.cn+" is approved — a Sl No can be proposed for trading only before that (unless the MD has decided it).");
+  if(r.t && (r.t.status==="proposed" || r.t.status==="concurred")) throw new Error("Sl "+r.sl+" is already "+(r.t.status==="proposed"?"waiting for the MD":"traded")+".");
+  if(!(f.vendors||[]).length) throw new Error("Pick the proposed vendor(s).");
+  if(!(Number(f.price)>0)) throw new Error("Give the vendor price for the whole Sl No.");
+  if(!(Number(f.weeks)>0)) throw new Error("Give the vendor's delivery in weeks.");
+  if(!String(f.quote||"").trim()) throw new Error("Give the vendor quote no / date.");
+  if(!String(f.why||"").trim()) throw new Error("Say why trade instead of make.");
+  const t = { status:"proposed", vendors:f.vendors, quote:String(f.quote).trim(), price:Number(f.price), extra:Number(f.extra)||0, weeks:Number(f.weeks), why:String(f.why).trim(),
+    oa:r.oa, est:r.est, qty:r.qty, by:W.me, at:new Date().toISOString(), vendor_changes:(r.t&&r.t.vendor_changes)||[], ...(mdDecided ? { decided_by:r.t.decided_by, decided_at:r.t.decided_at, decision:r.t.decision } : {}), history:tradeHist(r.t, W.me, "Proposed for trading — "+tradeINR(Number(f.price)+(Number(f.extra)||0))+" landed, vendor(s) "+f.vendors.join(", ")) };
+  await tradeSave(D.cn, r.sl, t);
+  const land = t.price+t.extra, m = r.oa ? (r.oa-land)/r.oa*100 : null;
+  try{ await notifyPeople(W.mdNames, "🔁 Trade Sl "+r.sl+" of "+D.cn+"? "+(r.e.description||r.e.model||"")+" — OA "+tradeINR(r.oa)+", vendor landed "+tradeINR(land)+(m!=null?" (margin "+m.toFixed(1)+"%)":"")+". Asked by "+W.me+".", "info",
+    { kind:"open", open:{ contract:D.cn }, group:"trade:"+D.cn+":"+r.sl }); }catch(e){}
+  try{ await logAudit("UPDATE","estimates",D.cn,"Sl "+r.sl+" proposed for trading: "+tradeINR(land)+" landed, "+t.vendors.join(", "),W.me); }catch(e){}
+  try{ APPR_CACHE.at = 0; }catch(e){}
+}
+async function tradeDecide(D, r, agree, note, W){
+  if(!W.md) throw new Error("The MD post ("+(W.mdNames.join(" or ")||"vacant")+") concurs on trading.");
+  if(!r.t || r.t.status!=="proposed") throw new Error("Sl "+r.sl+" is not waiting for a decision.");
+  const now = new Date().toISOString();
+  if(agree && D.bomDone && !r.t.decided_by) throw new Error("The Production BOM of "+D.cn+" was approved meanwhile — the Sl No can no longer be traded from here.");
+  // 2026-11-30T08:00:00Z: the Sl No keeps its normal route card — the vendor's stages are marked on it (light, not mandatory)
+  const t = { ...r.t, status: agree ? "concurred" : "declined", md_by:W.me, md_at:now, md_note:String(note||"").trim(), history:tradeHist(r.t, W.me, agree ? "MD concurred — traded" : "MD did not agree — made") };
+  await tradeSave(D.cn, r.sl, t);
+  try{ await notifyPeople(Array.from(new Set([r.t.by, ...W.pmNames].filter(Boolean))), (agree?"✓ Trading concurred":"✗ Trading not agreed")+" — Sl "+r.sl+" of "+D.cn+" "+(agree?"is bought complete: raise its PO (+ Traded Sl No on the PO). Its route card stays — mark the vendor's stages on it.":"stays made: the Production BOM carries on.")+(t.md_note?" Note: "+t.md_note:""), "info", { kind:"open", open:{ contract:D.cn } }); }catch(e){}
+  try{ notifDone("trade:"+D.cn+":"+r.sl, W.me); }catch(e){}
+  try{ await logAudit("UPDATE","estimates",D.cn,"Sl "+r.sl+" trading "+(agree?"concurred":"not agreed")+" by "+W.me+(t.md_note?" — "+t.md_note:""),W.me); }catch(e){}
+  try{ APPR_CACHE.at = 0; }catch(e){}
+}
+async function tradeRevert(D, r, why, W){
+  if(!(W.pm || W.md)) throw new Error("The Purchase Manager post ("+(W.pmNames.join(" or ")||"vacant")+") or the MD post ("+(W.mdNames.join(" or ")||"vacant")+") sends a traded Sl No back to manufacturing.");
+  if(!r.t || r.t.status!=="concurred") throw new Error("Sl "+r.sl+" is not traded.");
+  if(r.released.length) throw new Error("Sl "+r.sl+" is on released PO "+r.released.map(x=>x.po_no).join(", ")+" — it can no longer go back to manufacturing.");
+  if(r.drafts.length) throw new Error("Sl "+r.sl+" is on Draft PO "+r.drafts.map(x=>x.po_no).join(", ")+". Remove that line from the PO first, then send it back.");
+  if(!String(why||"").trim()) throw new Error("Say why it goes back to manufacturing.");
+  if(r.card && r.card.template_code==="TRADE"){   // only a TRADE card from the first trading build is removed (normal cards stay)
+    const { data: cells } = await sb.from("route_cell_tbl").select("id,mark").eq("card_id",r.card.id);
+    if((cells||[]).some(c=>String(c.mark||"").trim())) throw new Error("Sl "+r.sl+"'s TRADE route card is already being marked — it cannot go back.");
+    if((cells||[]).length) await sb.from("route_cell_tbl").delete().eq("card_id",r.card.id);
+    const x = await sb.from("route_card_tbl").delete().eq("id",r.card.id); if(x.error) throw new Error(x.error.message);
+  }
+  const now = new Date().toISOString();
+  const t = { ...r.t, status:"reverted", revert_by:W.me, revert_at:now, revert_why:String(why).trim(), history:tradeHist(r.t, W.me, "Back to manufacturing — "+String(why).trim()) };
+  await tradeSave(D.cn, r.sl, t);
+  // the Production BOM was approved without this Sl No: it goes back to the Technical Head to bring its lines in
+  if(D.plan && D.plan.prod_bom_approved_at){ try{ await sb.from("proc_plan_tbl").update({ bom_changed_at:now, bom_changed_by:W.me, bom_change_reason:"Sl "+r.sl+" back from trading to manufacturing — its BOM lines join the plan", bom_reapproved_at:null, bom_reapproved_by:null }).eq("id",D.plan.id); }catch(e){}
+    try{ await notifyPeople(postHolders("technical_head"), "Sl "+r.sl+" of "+D.cn+" is back from trading to manufacturing — re-approve the Production BOM so its lines are bought.", "info", { kind:"open", open:{ contract:D.cn } }); }catch(e){} }
+  try{ await notifyPeople(Array.from(new Set([...W.pmNames, ...W.mdNames, r.t.by].filter(Boolean))), "↩ Sl "+r.sl+" of "+D.cn+" is back to manufacturing ("+W.me+"): "+String(why).trim(), "info", { kind:"open", open:{ contract:D.cn } }); }catch(e){}
+  try{ await logAudit("UPDATE","estimates",D.cn,"Sl "+r.sl+" back from trading to manufacturing — "+String(why).trim(),W.me); }catch(e){}
+}
+function tradeStatusTag(t){ const s = t && t.status;
+  const M = { to_fill:["MD decided — Purchase to fill","#7a3e00","#fde6cc"], proposed:["Awaiting MD","#7a5a00","#fdf1d0"], concurred:["Traded","#8a5a00","#fff0d6"], declined:["Made (MD did not agree)","#1f4f8f","#e7f1ff"], reverted:["Made (back from trading)","#1f4f8f","#e7f1ff"] };
+  const x = M[s] || ["Made","#1f4f8f","#e7f1ff"]; return h("span",{style:{fontSize:11.5,fontWeight:700,padding:"2px 8px",borderRadius:10,background:x[2],color:x[1],whiteSpace:"nowrap"}},x[0]); }
+function TradeModal({ cn, user, onClose }){
+  const [D,setD] = useState(null); const [W,setW] = useState(null); const [err,setErr] = useState(""); const [form,setForm] = useState(null); const [vendors,setVendors] = useState([]); const [busy,setBusy] = useState(false); const [msg,setMsg] = useState(""); const [note,setNote] = useState({});
+  const load = async()=>{ setErr(""); try{ const [d, w] = await Promise.all([tradeLoad(cn), tradeWho(user)]); setD(d); setW(w); }catch(e){ setErr(String(e.message||e)); } };
+  useEffect(()=>{ load(); (async()=>{ try{ const r = await sb.from("vendor_tbl").select("vendor_name").order("vendor_name"); setVendors(Array.from(new Set((r.data||[]).map(v=>v.vendor_name).filter(Boolean)))); }catch(e){} })(); },[cn]);
+  const run = async(f, ok)=>{ setBusy(true); setMsg(""); try{ await f(); setMsg(ok); appToast(ok); await load(); }catch(e){ setMsg("✗ "+String(e.message||e)); } finally{ setBusy(false); } };
+  const sh = { position:"fixed", inset:0, background:"rgba(0,0,0,.45)", zIndex:4000, display:"flex", alignItems:"flex-start", justifyContent:"center", padding:"40px 12px", overflow:"auto" };
+  const th = { textAlign:"left", fontSize:11.5, color:colors.muted, padding:"6px 8px", borderBottom:"1px solid "+colors.border };
+  const td = { padding:"8px", borderBottom:"1px solid #efede6", fontSize:12.5, verticalAlign:"top" };
+  const num = { ...td, textAlign:"right", whiteSpace:"nowrap", fontFamily:"monospace" };
+  const lab = { display:"block", fontSize:11.5, color:colors.muted, margin:"8px 0 3px" }; const star = h("span",{style:{color:"#c0262d"}}," *");
+  const F = form; const fr = F && D ? D.rows.find(x=>x.sl===F.sl) : null;
+  const land = F ? (Number(F.price)||0)+(Number(F.extra)||0) : 0; const mg = fr && fr.oa ? (fr.oa-land)/fr.oa*100 : null;
+  return h("div",{"data-testid":"trade-modal",onClick:e=>{ if(e.target===e.currentTarget) onClose(); },style:sh},
+    h("div",{style:{background:"#fff",borderRadius:10,width:980,maxWidth:"100%",padding:"14px 18px"}},
+      h("div",{style:{display:"flex",justifyContent:"space-between",gap:10,alignItems:"center"}}, h("div",{style:{fontWeight:700,fontSize:15}},"🔁 Trade a Sl No — "+cn), h("button",{onClick:onClose,style:btnSmall},"Close")),
+      h("div",{style:{fontSize:12,color:colors.muted,margin:"2px 0 10px"}},"Before the Production BOM is approved, the Purchase Manager post may propose that a Sl No is bought complete (or fill one the MD has decided, at any stage); the MD post concurs. The Sl No keeps its route card — the vendor's stages are marked on it. Until its vendor PO is released, a traded Sl No can go back to manufacturing."),
+      err ? h("div",{style:{color:"#a3312a",fontSize:12.5}},err) : null,
+      D && D.missing ? h("div",{style:{color:"#a3312a",fontSize:12.5}},"Run "+TRADE_SQL+" first (both companies).") : null,
+      D && !D.missing ? h(React.Fragment,null,
+        D.bomDone ? h("div",{style:{fontSize:12,background:"#f4f2ea",borderRadius:5,padding:"5px 8px",marginBottom:8}},"Production BOM approved "+fmtDMY(D.plan.prod_bom_approved_at)+" — no new trading proposals on this contract, except Sl Nos the MD has decided (Fill & send to MD). Traded Sl Nos stay traded (or go back, until their PO is released).") : null,
+        h("table",{style:{width:"100%",borderCollapse:"collapse"}},
+          h("thead",null,h("tr",null, h("th",{style:th},"Sl"), h("th",{style:th},"Item"), h("th",{style:{...th,textAlign:"right"}},"Qty"), h("th",{style:{...th,textAlign:"right"}},"OA value"), h("th",{style:th},"Route"), h("th",{style:th},"Trading"), h("th",{style:th},""))),
+          h("tbody",null, D.rows.map(r=>{ const t = r.t, st = t && t.status; const l2 = t ? (Number(t.price)||0)+(Number(t.extra)||0) : 0; const m2 = t && r.oa ? (r.oa-l2)/r.oa*100 : null;
+            return h("tr",{key:r.sl,"data-testid":"trade-row-"+r.sl},
+              h("td",{style:td},r.sl), h("td",{style:td}, h("div",{style:{fontWeight:600}},r.e.model||""), h("div",{style:{color:colors.muted,fontSize:11.5}},r.e.description||"")),
+              h("td",{style:num},r.qty), h("td",{style:num},r.oa?tradeINR(r.oa):"—"),
+              h("td",{style:td}, tradeStatusTag(t), r.card ? h("div",{style:{fontSize:11,color:colors.muted,marginTop:3}},"Route card "+r.card.template_code) : null),
+              h("td",{style:{...td,fontSize:12}}, st==="to_fill" ? h("div",{style:{color:"#7a3e00"}},"Decided by "+(t.decided_by||"the MD")+" on "+fmtDMY(t.decided_at)+" — Purchase fills the vendor, price and delivery and sends it back for concurrence.") : t && st!=="reverted" && st!=="declined" ? h(React.Fragment,null,
+                  h("div",null,"Vendor(s): ",h("b",null,(t.vendors||[]).join(", "))), h("div",null,"Vendor "+tradeINR(t.price)+(t.extra?" + "+tradeINR(t.extra):"")+" · "+t.weeks+" wk · "+(t.quote||"")),
+                  m2!=null ? h("div",{style:{color:m2<TRADE_WARN_PCT?"#a3312a":"#0f6a4c",fontWeight:700}},"Margin "+m2.toFixed(1)+"%"+(m2<TRADE_WARN_PCT?" — under "+TRADE_WARN_PCT+"%":"")) : null,
+                  h("div",{style:{color:colors.muted}},"Why: "+(t.why||"")),
+                  r.pos.length ? h("div",null,"PO: "+r.pos.map(x=>x.po_no+(x.head.approved_pm_at?" (released)":" (Draft)")).join(", ")) : null,
+                  (t.vendor_changes||[]).length ? h("div",{style:{color:"#7a5a00"}},"Vendor changed: "+t.vendor_changes.map(v=>v.vendor+" on "+v.po_no+" — "+v.reason).join("; ")) : null)
+                : (t && (st==="declined"||st==="reverted") ? h("div",{style:{color:colors.muted}}, st==="declined" ? "MD did not agree"+(t.md_note?": "+t.md_note:"") : "Back to manufacturing: "+(t.revert_why||"")) : null)),
+              h("td",{style:{...td,whiteSpace:"nowrap"}},
+                ((!st || st==="declined" || st==="reverted") && !D.bomDone || st==="to_fill") && r.qty>0 && W && W.pm ? h("button",{"data-testid":"trade-propose-"+r.sl,onClick:()=>{ setMsg(""); setForm({ sl:r.sl, vendors:[], quote:"", price:"", extra:"", weeks:"", why:"", sent:false }); },style:{...btnSmall,borderColor:"#0f7a5c",color:"#0f7a5c"}},st==="to_fill"?"Fill & send to MD":"Propose trading") : null,
+                st==="to_fill" && W && !W.pm ? h("span",{style:{fontSize:11.5,color:colors.muted}},"With Purchase ("+(W.pmNames.join(" or ")||"post vacant")+") to fill") : null,
+                st==="proposed" && W && W.md ? h("div",{style:{display:"flex",flexDirection:"column",gap:4,minWidth:170}},
+                  h("input",{placeholder:"note (optional)",value:note[r.sl]||"",onChange:e=>setNote(n=>({ ...n, [r.sl]:e.target.value })),style:{...inputStyle,fontSize:12,padding:"3px 6px"}}),
+                  h("button",{"data-testid":"trade-agree-"+r.sl,disabled:busy,onClick:()=>run(()=>tradeDecide(D, r, true, note[r.sl], W),"✓ Concurred — Sl "+r.sl+" is traded"),style:{...btnSmall,background:"#0f7a5c",color:"#fff",borderColor:"#0f7a5c",fontWeight:700}},"Concur — trade it"),
+                  h("button",{"data-testid":"trade-decline-"+r.sl,disabled:busy,onClick:()=>run(()=>tradeDecide(D, r, false, note[r.sl], W),"Sl "+r.sl+" stays made"),style:{...btnSmall,borderColor:"#c0262d",color:"#a3312a"}},"Not agreed — make it")) : null,
+                st==="proposed" && W && !W.md ? h("span",{style:{fontSize:11.5,color:colors.muted}},"With the MD ("+(W.mdNames.join(" or ")||"post vacant")+")") : null,
+                st==="concurred" && W && (W.pm||W.md) && !r.released.length ? h("button",{"data-testid":"trade-revert-"+r.sl,disabled:busy,onClick:()=>{ const why = prompt("Send Sl "+r.sl+" back to manufacturing — why?"); if(why==null) return; run(()=>tradeRevert(D, r, why, W),"↩ Sl "+r.sl+" is back to manufacturing"); },style:{...btnSmall,borderColor:"#1f5aa6",color:"#1f5aa6"}},"↩ Back to manufacturing") : null,
+                st==="concurred" && r.released.length ? h("span",{style:{fontSize:11.5,color:colors.muted}},"PO released — stays traded") : null)); }))),
+        msg ? h("div",{"data-testid":"trade-msg",style:{marginTop:8,fontSize:12.5,color:/^✗/.test(msg)?"#a3312a":"#0f5a3d",fontWeight:600}},msg) : null,
+        F && fr ? h("div",{"data-testid":"trade-form",style:{marginTop:12,border:"1px solid #cfe6db",background:"#f6fbf8",borderRadius:8,padding:"10px 12px",display:"grid",gridTemplateColumns:"minmax(0,1.2fr) minmax(0,1fr)",gap:14}},
+          h("div",null,
+            h("div",{style:{fontWeight:700,fontSize:13.5}},"Propose trading — Sl "+F.sl+" · "+(fr.e.model||"")+" × "+fr.qty),
+            h("span",{style:lab},"Proposed vendor(s)",star," — can change at PO"),
+            h("select",{"data-testid":"trade-vendors",multiple:true,size:6,value:F.vendors,onChange:e=>setForm({ ...F, sent:false, vendors:Array.from(e.target.selectedOptions).map(o=>o.value) }),style:{...inputStyle,width:"100%",height:120}}, vendors.map(v=>h("option",{key:v,value:v},v))),
+            h("div",{style:{fontSize:11,color:colors.muted}},"Ctrl / ⌘ + click for more than one."),
+            h("span",{style:lab},"Vendor quote no / date",star), h("input",{"data-testid":"trade-quote",value:F.quote,onChange:e=>setForm({ ...F, sent:false, quote:e.target.value }),style:{...inputStyle,width:"100%",boxSizing:"border-box"}}),
+            h("div",{style:{display:"grid",gridTemplateColumns:"1fr 1fr 1fr",gap:8}},
+              h("div",null, h("span",{style:lab},"Vendor price, whole Sl No (₹)",star), h("input",{"data-testid":"trade-price",type:"number",value:F.price,onChange:e=>setForm({ ...F, sent:false, price:e.target.value }),style:{...inputStyle,width:"100%",boxSizing:"border-box"}})),
+              h("div",null, h("span",{style:lab},"Freight / inspection (₹)"), h("input",{"data-testid":"trade-extra",type:"number",value:F.extra,onChange:e=>setForm({ ...F, sent:false, extra:e.target.value }),style:{...inputStyle,width:"100%",boxSizing:"border-box"}})),
+              h("div",null, h("span",{style:lab},"Delivery (weeks)",star), h("input",{"data-testid":"trade-weeks",type:"number",value:F.weeks,onChange:e=>setForm({ ...F, sent:false, weeks:e.target.value }),style:{...inputStyle,width:"100%",boxSizing:"border-box"}}))),
+            h("span",{style:lab},"Why trade instead of make",star), h("textarea",{"data-testid":"trade-why",rows:2,value:F.why,onChange:e=>setForm({ ...F, sent:false, why:e.target.value }),style:{...inputStyle,width:"100%",boxSizing:"border-box"}}),
+            h("div",{style:{display:"flex",gap:8,marginTop:10}},
+              h("button",{"data-testid":"trade-send",disabled:busy||F.sent,onClick:async()=>{ setBusy(true); setMsg(""); try{ await tradePropose(D, fr, F, W); setForm({ ...F, sent:true }); setMsg("✓ Sent to the MD ("+(W.mdNames.join(" or ")||"post vacant")+") — Sl "+F.sl+" is awaiting the concurrence."); appToast("Sent to the MD for concurrence"); await load(); }catch(e){ setMsg("✗ "+String(e.message||e)); } finally{ setBusy(false); } },style:{...btnPrimary,opacity:(busy||F.sent)?0.6:1}},F.sent?"✓ Sent to MD":"Send to MD for concurrence"),
+              h("button",{onClick:()=>setForm(null),style:btnSecondary},"Close the form"))),
+          h("div",null,
+            h("div",{style:{fontWeight:700,fontSize:13,marginBottom:6}},"Sl No PO value vs vendor PO value"),
+            h("div",{style:{display:"flex",justifyContent:"space-between",fontSize:12.5,padding:"5px 8px",background:"#fff",borderRadius:5,marginBottom:5}}, h("span",null,"Sl "+F.sl+" on the customer PO (OA)"), h("b",null,fr.oa?tradeINR(fr.oa):"no PO price")),
+            h("div",{style:{display:"flex",justifyContent:"space-between",fontSize:12.5,padding:"5px 8px",background:"#fff",borderRadius:5,marginBottom:5}}, h("span",null,"Vendor, landed"), h("b",null,tradeINR(land))),
+            h("div",{"data-testid":"trade-margin",style:{background:mg!=null&&mg<TRADE_WARN_PCT?"#fdecea":"#ffd84a",color:mg!=null&&mg<TRADE_WARN_PCT?"#8a1f19":"#101418",borderRadius:7,padding:"10px 12px",margin:"6px 0"}},
+              h("div",{style:{fontSize:12,fontWeight:700}},"Margin if traded"), h("div",{style:{fontSize:28,fontWeight:800,lineHeight:1.1}}, mg==null?"—":mg.toFixed(1)+"%"),
+              h("div",{style:{fontSize:12}}, fr.oa ? tradeINR(fr.oa-land)+" on this Sl No"+(mg!=null&&mg<TRADE_WARN_PCT?" — under "+TRADE_WARN_PCT+"%: shown in red to the MD":"") : "The OA has no PO price for this Sl No yet")),
+            h("div",{style:{display:"flex",justifyContent:"space-between",fontSize:12,padding:"5px 8px",color:colors.muted}}, h("span",null,"Our estimate to make it (BOM)"), h("span",null, fr.est ? tradeINR(fr.est)+(fr.oa?" · "+((fr.oa-fr.est)/fr.oa*100).toFixed(1)+"%":"") : "—")),
+            h("div",{style:{fontSize:11.5,color:colors.muted}},"Compared on the whole Sl No, not on BOM lines."))) : null) : null));
+}
+function TradeChip({ contractInfo, user }){
+  const cn = contractInfo && contractInfo.contract_number; const [n,setN] = useState(null); const [open,setOpen] = useState(false);
+  const load = async()=>{ if(!cn) return; try{ const { data, error } = await sb.from("estimates").select("item_sl_no,trade").eq("reference_number",String(cn)); if(error){ setN(null); return; }
+    const ts = (data||[]).map(tradeOf).filter(Boolean); setN({ p:ts.filter(t=>t.status==="proposed").length, c:ts.filter(t=>t.status==="concurred").length, f:ts.filter(t=>t.status==="to_fill").length }); }catch(e){ setN(null); } };
+  useEffect(()=>{ load(); },[cn]);
+  if(!cn || n===null) return null;
+  const txt = n.f ? "🔁 Trading — "+n.f+" to fill (MD decided)" : n.p ? "🔁 Trading — "+n.p+" awaiting MD" : n.c ? "🔁 "+n.c+" Sl No"+(n.c>1?"s":"")+" traded" : "🔁 Trade a Sl No";
+  return h(React.Fragment,null,
+    h("button",{"data-testid":"trade-chip",onClick:()=>setOpen(true),title:"Trade a Sl No (whole item bought and sold on) — Purchase Manager proposes, MD concurs",style:{...btnSmall,fontSize:11,padding:"2px 9px",borderRadius:9,background:n.f?"#fde6cc":n.p?"#fdf1d0":n.c?"#fff0d6":"#fff",color:n.f?"#7a3e00":n.p?"#7a5a00":n.c?"#8a5a00":colors.muted,borderColor:n.f?"#e8b37a":n.p?"#f0d58c":colors.border,fontWeight:n.f||n.p||n.c?700:400}},txt),
+    open ? h(TradeModal,{ cn, user, onClose:()=>{ setOpen(false); load(); } }) : null);
+}
+// ---- the PO side: lines that point to a traded Sl No, and the check against the MD's concurrence ----
+async function tradeConcurredFor(cn){
+  const { data, error } = await sb.from("estimates").select("item_sl_no,model,description,order_qty,cancelled_qty,gst_hsn_sac,trade").eq("reference_number",String(cn)).order("item_sl_no");
+  if(error) return [];
+  return (data||[]).filter(e=>{ const t = tradeOf(e); return t && t.status==="concurred"; }); }
+async function tradePoGate(po, lines, user){
+  const tl = (lines||[]).filter(tradeIs); if(!tl.length) return "";
+  const W = await tradeWho(user); const bad = [];
+  const by = new Map(); tl.forEach(l=>{ const k = l.source; by.set(k, [...(by.get(k)||[]), l]); });
+  for(const [src, ls] of by){
+    const k = tradeParse(src); if(!k){ bad.push("A line points to an unknown Sl No ("+src+")."); continue; }
+    if(String(po.contract_ref||"").trim() && String(po.contract_ref).trim()!==k.cn){ bad.push("Sl "+k.sl+" belongs to "+k.cn+", not to this PO's contract "+po.contract_ref+"."); continue; }
+    const { data: e } = await sb.from("estimates").select("trade").eq("reference_number",k.cn).eq("item_sl_no",k.sl).maybeSingle();
+    const t = tradeOf(e);
+    if(!t || t.status!=="concurred"){ bad.push("Sl "+k.sl+" of "+k.cn+" is not concurred for trading"+(t?" ("+t.status+")":"")+" — remove the line."); continue; }
+    const here = ls.reduce((s,l)=>s+(purLineAmt(l).amt||0),0);
+    const { data: others } = await sb.from("po_register_items").select("po_no,amount").eq("source",src).neq("po_no",po.po_no||"");
+    let elsewhere = 0; const oNos = Array.from(new Set((others||[]).map(x=>x.po_no)));
+    if(oNos.length){ const { data: hs } = await sb.from("po_register").select("po_no,status").in("po_no",oNos); const live = new Set((hs||[]).filter(x=>x.status!=="Cancelled").map(x=>x.po_no)); (others||[]).forEach(x=>{ if(live.has(x.po_no)) elsewhere += Number(x.amount)||0; }); }
+    const cap = Number(t.price)||0;
+    if(here+elsewhere > cap+0.5) bad.push("Sl "+k.sl+" of "+k.cn+": PO value "+tradeINR(here+elsewhere)+(elsewhere?" (with "+tradeINR(elsewhere)+" on other POs)":"")+" is above the MD's concurrence of "+tradeINR(cap)+". Bring the price down, or the Purchase Manager sends it back to manufacturing and proposes again at the new price (🔁 on the OA).");
+    if(po.vendor_name && !(t.vendors||[]).includes(po.vendor_name) && !(t.vendor_changes||[]).some(v=>v.po_no===po.po_no && v.vendor===po.vendor_name)){
+      const why = prompt("Sl "+k.sl+" of "+k.cn+" was concurred with "+(t.vendors||[]).join(", ")+".\n\nThis PO is on "+po.vendor_name+" — why the change? (required)");
+      if(!why || !why.trim()){ bad.push("Sl "+k.sl+": the vendor is not one of the proposed vendors — give the reason for the change."); continue; }
+      const t2 = { ...t, vendor_changes:[ ...(t.vendor_changes||[]), { po_no:po.po_no, vendor:po.vendor_name, reason:why.trim(), by:W.me, at:new Date().toISOString() } ], history:tradeHist(t, W.me, "Vendor changed to "+po.vendor_name+" on "+po.po_no+" — "+why.trim()) };
+      try{ await tradeSave(k.cn, k.sl, t2); }catch(x){ bad.push(String(x.message||x)); }
+      try{ await notifyPeople(W.mdNames, "Traded Sl "+k.sl+" of "+k.cn+": vendor changed to "+po.vendor_name+" on "+(po.po_no||"the PO")+" (proposed: "+(t.vendors||[]).join(", ")+") — "+why.trim(), "info", { kind:"open", open:{ contract:k.cn } }); }catch(x){}
+    }
+  }
+  return bad.length ? "Traded Sl No on this PO:\n\n• "+bad.join("\n• ") : "";
+}
+function TradePoPick({ po, onPick, onClose }){
+  const [list,setList] = useState(null);
+  useEffect(()=>{ (async()=>{ const L = await tradeConcurredFor(po.contract_ref); setList(L); })(); },[po.contract_ref]);
+  return h("div",{"data-testid":"trade-po-pick",onClick:e=>{ if(e.target===e.currentTarget) onClose(); },style:{position:"fixed",inset:0,background:"rgba(0,0,0,.4)",zIndex:4100,display:"flex",alignItems:"flex-start",justifyContent:"center",padding:"70px 12px"}},
+    h("div",{style:{background:"#fff",borderRadius:10,width:560,maxWidth:"100%",padding:"14px 18px"}},
+      h("div",{style:{fontWeight:700,fontSize:15}},"+ Traded Sl No — "+(po.contract_ref||"")),
+      h("div",{style:{fontSize:12,color:colors.muted,margin:"2px 0 8px"}},"The whole Sl No is bought complete (MD concurred). Its PO value is checked against the concurrence."),
+      list===null ? h("div",{style:{fontSize:12.5}},"Reading…") : !list.length ? h("div",{style:{fontSize:12.5,color:colors.muted}},"No Sl No of this contract is concurred for trading.") :
+        list.map(e=>{ const t = tradeOf(e); const q = tradeQty(e);
+          return h("div",{key:e.item_sl_no,style:{display:"flex",justifyContent:"space-between",gap:10,alignItems:"center",padding:"7px 0",borderBottom:"1px solid #efede6",fontSize:12.5}},
+            h("div",null, h("b",null,"Sl "+e.item_sl_no+" · "+(e.model||"")+" × "+q), h("div",{style:{color:colors.muted,fontSize:11.5}},(e.description||"")+" — concurred "+tradeINR(t.price)+" with "+(t.vendors||[]).join(", "))),
+            h("button",{"data-testid":"trade-po-add-"+e.item_sl_no,onClick:()=>onPick(e),style:btnSmall},"Add")); }),
+      h("div",{style:{textAlign:"right",marginTop:10}}, h("button",{onClick:onClose,style:btnSecondary},"Close"))));
+}
+
 // ---------- Part 2: job work on a returnable DC ----------
 async function mfgJwNo(){
   const yy = String(new Date().getFullYear()).slice(2);
@@ -87569,8 +88457,7 @@ async function ospSync(only, by, Min){
         else if(k==="start" || k==="pas") names = ["purchase_manager","purchase_engineer"].flatMap(p=>postHolders(p));
         else if(k==="prod") names = postHolders("production_manager");
         else names = await ospNames(OSP_COLS.find(c=>c.k===k));
-        if(k==="pa") names = supers;
-        if(k==="pba") names = Array.from(new Set([...supers, ...postHolders(apprPostKeyOf("md")||"managing_director")]));   // 2026-11-13T12:00:00Z: Super Admin or MD
+        if(k==="pa" || k==="pba") names = mdOrSA(supers);   // 2026-12-01T03:00:00Z: the MD post; Super Admins only if it has no holder
         if(k==="pbe") names = postHolders("purchase_manager");
         if(k==="pbm" || k==="pbp"){ let ow = (x.pb && x.pb.owner) || ""; if(!ow){ try{ const o = await poOwnerOf(cn); ow = (o && o.owner) || ""; }catch(e){} } names = ow ? [ow] : postHolders("purchase_manager"); }
         const due = k==="oacust" ? today : k==="so" ? wdAdd(today,3) : (k==="pr"||k==="pa"||k==="pas") ? wdAdd(today,2) : (k==="start"||k==="pbm"||k==="pbe"||k==="pbp"||k==="pba") ? wdAdd(today,3) : null;
@@ -87627,7 +88514,7 @@ async function ospSync(only, by, Min){
     if(!only){
       const D = M.st.get("__daily__") || {}; const de = { ...(D.esc||{}) };
       if(chaseRows.length && de.chase!==today){
-        const to = Array.from(new Set([...OSP_CHASE_LIST.flatMap(p=>postHolders(p)), ...supers]));
+        const to = Array.from(new Set([...OSP_CHASE_LIST.flatMap(p=>postHolders(p)), ...mdOrSA(supers)]));   // 2026-12-01T03:00:00Z
         await notifyPeople(to, "PO awaited on "+chaseRows.length+" order"+(chaseRows.length>1?"s":"")+": "+chaseRows.sort((a,b)=>b.d-a.d).slice(0,12).map(r=>r.cn+" ("+r.d+" d)").join(", ")+(chaseRows.length>12?" …":"")+". Contract Register → PO awaited.", "order_status", { kind:"open", open:{ tab:"contract_register" } });
         de.chase = today; try{ await ospStageUpsert("__daily__", { esc:de }); }catch(e){}
       }
@@ -88838,8 +89725,8 @@ async function ctfInfo(cn, force){
     if(k==="ph" && cur!=="ph") return;
     if(info.kind==="cancel"){ info.steps.push({ k, label, s:"todo", who:"" }); return; }
     const s = info.kind==="closed" ? "done" : ci<0 ? "todo" : i<ci ? "done" : i===ci ? "now" : "todo";
-    const posts = CTF_POSTS[k]||[]; const names = (k==="pa"||k==="pba") ? sas : ctfNames(posts);
-    info.steps.push({ k, label: s==="now" && info.holding.length ? label+": "+info.holding[0] : label, s, who: s==="done" ? "" : ctfWho(names, (k==="pa"||k==="pba")?["Super Admin"]:posts), late: s==="now" && info.late });
+    const posts = CTF_POSTS[k]||[]; const names = (k==="pa"||k==="pba") ? mdOrSA(sas) : ctfNames(posts);
+    info.steps.push({ k, label: s==="now" && info.holding.length ? label+": "+info.holding[0] : label, s, who: s==="done" ? "" : ctfWho(names, (k==="pa"||k==="pba")?(postHolders(apprPostKeyOf("md")||"managing_director").length?[apprPostKeyOf("md")||"managing_director"]:["Super Admin"]):posts), late: s==="now" && info.late });
   });
   if(info.kind==="cancel") info.steps = [];
   // recommended actions
@@ -108141,7 +109028,7 @@ function MrAskTechHead({ user, preset, onClose }){
       why:d.why.trim(), contract_no:String(d.contract_no||"").trim()||null, kind:"new line", asked_by:me||user?.username||"", state:"pending" };
     const { data, error } = await sb.from("material_line_request_tbl").insert(rec).select().maybeSingle();
     if(error){ setBusy(false); alert(mrvErr(error)); return; }
-    const to = Array.from(new Set([...(P?P.th:[]), ...(P?P.supers:[])]));
+    const to = apprOwnersElseSA(P?P.th:[], P?P.supers:[]);   // 2026-12-01T03:00:00Z
     try{ await notifyPeople(to, (me||"Someone")+" asks for a new Material rates line: "+rec.material_shape+" · "+rec.material_spec+(rec.material_grade?" · "+rec.material_grade:"")+" — "+rec.why+(rec.contract_no?" ("+rec.contract_no+")":"")+". Setup › Raw material › Material rates › Line requests (1 day).",
       "action", { kind:"act", open:{ tab:"material_rates" }, group:"mlr:"+((data&&data.id)||"") }); }catch(e){}
     await logAudit("INSERT","material_line_request_tbl",String((data&&data.id)||""),"Asked for "+rec.material_spec+" "+(rec.material_grade||""),user?.username||"unknown",null,rec);
@@ -108199,7 +109086,7 @@ function VendorApprovals({ user, vendor, onChanged }){
     const me = await despMe(user); const P = await mrvPeople();
     const { data, error } = await sb.from("vendor_approval_request_tbl").insert({ vendor_name:vendor.vendor_name, approval:a, reason:reason.trim(), asked_by:me||user?.username||"", state:"pending" }).select().maybeSingle();
     if(error){ setErr(mrvErr(error)); return; }
-    try{ await notifyPeople(Array.from(new Set([...P.pm, ...P.supers])), (me||"Someone")+" asks to remove the "+a+" approval from "+vendor.vendor_name+": "+reason+". Purchase › Vendors.", "action", { kind:"act", open:{ tab:"vendors" }, group:"var:"+((data&&data.id)||"") }); }catch(e){}
+    try{ await notifyPeople(apprOwnersElseSA(P.pm, P.supers), (me||"Someone")+" asks to remove the "+a+" approval from "+vendor.vendor_name+": "+reason+". Purchase › Vendors.", "action", { kind:"act", open:{ tab:"vendors" }, group:"var:"+((data&&data.id)||"") }); }catch(e){}
     appToast("Sent to "+mrvNames(P.pm)+" (Purchase Manager) to approve the removal."); loadPending();
   };
   const settle = async(r, ok)=>{
@@ -108468,7 +109355,7 @@ function ImtReturnDialog({ user, me, P, onClose, onSaved }){
             try{ await stepOpen({ module:"setup", doc_type:"mr_auto", doc_ref:String(line.id), step:"approve", title:"Approve auto-made Material rates line: "+tshape+" · "+spec+" · "+it.grade+" (from "+no+")", owner:(postHolders("technical_head")[0]||null), also:postHolders("technical_head").slice(1), manager_post:"technical_head", escalate:"role:super_admin", link_tab:"material_rates", labels:["Material rates"],
               cardText:"Made by itself for a "+tshape.toLowerCase()+" returned on "+no+". Check it in Setup › Raw material › Material rates (3 days)." }, who); }catch(e){}
             const MP = await mrvPeople();
-            try{ await notifyPeople(Array.from(new Set([...MP.th, ...MP.supers])), "Material rates line made by itself: "+tshape+" · "+spec+" · "+it.grade+" (for a return on "+no+"). Approve it within 3 days — Setup › Raw material › Material rates.", "action", { kind:"act", open:{ tab:"material_rates" }, group:"mra:"+line.id }); }catch(e){}
+            try{ await notifyPeople(apprOwnersElseSA(MP.th, MP.supers), "Material rates line made by itself: "+tshape+" · "+spec+" · "+it.grade+" (for a return on "+no+"). Approve it within 3 days — Setup › Raw material › Material rates.", "action", { kind:"act", open:{ tab:"material_rates" }, group:"mra:"+line.id }); }catch(e){}
           }
           item = await imtItemForRate(line, who);
         }
