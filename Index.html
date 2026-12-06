@@ -77,7 +77,7 @@ td:hover > .hoverPeekPop { display:block; }
 // sessionStorage guard prevents a reload loop if version.txt is ever
 // missing, unreachable, or the network is offline.
 (function(){
-  var APP_BUILD_VERSION = "2026-12-06T08:00:00Z";
+  var APP_BUILD_VERSION = "2026-12-06T10:00:00Z";
   // Published so the app can read it — issue reports record the build they
   // were raised on, which answers a good share of them outright. ONE source:
   // declaring a second copy in the app script would drift on the first build
@@ -4740,10 +4740,19 @@ function BomEntryForm({ onGoToTab, user }) {
         const c = {...r};
         delete c.id;
         c.item = itemFilter; c.size = newSize; c.model = newModel;
+        // 2026-12-06T10:00:00Z: castings on a clone — spec Casting-<new model>; weight copied but marked Calculated (not actual) until weighed; piece prices stay with the old model
+        if(castIsShape(c.material_shape)){ c.material_spec = castSpecFor(newModel);
+          if(cwN(c.cast_wt_kg)>0){ c.cast_wt_src = "Calculated"; c.cast_wt_by = user?.employee_name||user?.username||"app"; c.cast_wt_at = new Date().toISOString(); } }
         return c;
       });
+      if(newRows.some(c=>castIsShape(c.material_shape))) await castEnsureSpec(castSpecFor(newModel), user?.username);
       const { data:inserted, error:insErr } = await sb.from("bom").insert(newRows).select();
       if(insErr) throw insErr;
+      try{ const ch = (inserted||[]).filter(b=>castIsShape(b.material_shape) && cwN(b.cast_wt_kg)>0);
+        if(ch.length) await sb.from("cast_wt_hist").insert(ch.map(b=>({ bom_id:String(b.id), model:newModel, old_kg:null, new_kg:cwN(b.cast_wt_kg), grade:b.cast_wt_grade||CW_DEF_GRADE, src:"Calculated", by_name:b.cast_wt_by, at:b.cast_wt_at, note:"copied from "+sourceModel+" on clone — not actual; enter the real weight when known" })));
+        const nc = (inserted||[]).filter(b=>castIsShape(b.material_shape)).length;
+        if(nc) appToast("Castings: "+nc+" line(s) now on Casting-"+newModel+". Weights copied from "+sourceModel+" as Calculated — enter the real weights in 🧱 Casting weights. Piece prices are not copied.");
+      }catch(e){ console.warn("clone casting history", e); }
       await logAudit("INSERT","bom",newModel,"Cloned BOM from \""+sourceModel+"\" ("+newRows.length+" line"+(newRows.length===1?"":"s")+") into "+(clash?"existing empty model \"":"new model \"")+newModel+"\" (Item="+itemFilter+", Size="+newSize+")",user?.username||"unknown",null,{lineCount:newRows.length,sourceModel});
       if(!clash) setModelCatalog(m=>[...m,{item:itemFilter,size:newSize,model:newModel}]);
       if(!allModels.includes(newModel)) setAllModels(m=>[...m,newModel].sort(naturalCompare));
@@ -8055,6 +8064,7 @@ async function loadMasterData(setMasterData) {
   });
   subAssembliesByComponent.forEach(list=>list.sort());
   castWrap(gradesBySpec, rateBySpecGrade, rateRows);   // 2026-12-05T09:00:00Z: casting rate fall-backs
+  await cwLoadCache(true);   // 2026-12-06T10:00:00Z: casting weights for pricing
   setMasterData({ models, customModelName, itemOptions, modelCatalog, gradesBySpec, rateBySpecGrade, allSpecs, uoms, allComponents, subAssembliesByComponent, loadingMaster:false });
 }
 
@@ -9790,7 +9800,7 @@ function Estimator({ user, masterData, sessionCompanyId, sessionCompany, onRefre
       const selGrade=match?(match.matchedGrade||(unmatchedSelections[key]||"")):""
       if(!selGrade) return;
       const spec=l.material_spec||"";
-      const hit=spec?rateBySpecGrade.get(spec+"||"+selGrade):null;
+      const hit=spec?castLineRate(rateBySpecGrade,l,spec,selGrade):null;   // 2026-12-06T10:00:00Z: castings priced from weight
       newOverrides[l.id]={grade:selGrade,rate:hit?hit.rate:0};
     });
     setOverrides(newOverrides);
@@ -10248,7 +10258,7 @@ function Estimator({ user, masterData, sessionCompanyId, sessionCompany, onRefre
       const selGrade = sg.needsExplode ? mocLineSelections[l.id] : mocSelections[sg.shape];
       if(!selGrade) return; // skip unselected groups/lines
       const spec = l.material_spec||"";
-      const hit = spec ? rateBySpecGrade.get(spec+"||"+selGrade) : null;
+      const hit = spec ? castLineRate(rateBySpecGrade, l, spec, selGrade) : null;   // 2026-12-06T10:00:00Z
       newOverrides[l.id] = { grade: selGrade, rate: hit ? hit.rate : 0 };
     });
     setOverrides(newOverrides);
@@ -10311,15 +10321,18 @@ function Estimator({ user, masterData, sessionCompanyId, sessionCompany, onRefre
       const qty=ov.qty_required!==undefined?Number(ov.qty_required)||0:(l.qty_required||0);
       const uom=ov.uom!==undefined?ov.uom:(l.uom||"");
       let rate;
+      let castHow="";
+      const cHit=hasSpec&&selGrade?castLineRate(rateBySpecGrade,{...l,uom},spec,selGrade):null;   // 2026-12-06T10:00:00Z
       if(ov.rate!==undefined){rate=Number(ov.rate)||0;}
-      else if(hasSpec&&selGrade){const hit=rateBySpecGrade.get(spec+"||"+selGrade);rate=hit?hit.rate:0;}
+      else if(hasSpec&&selGrade){rate=cHit?cHit.rate:0;}
       else{rate=0;}
+      if(cHit&&cHit.how&&Math.abs(rate-cHit.rate)<0.005) castHow=cHit.how;
       const cost=qty*rate; const sf=ov.sf!==undefined?Number(ov.sf)||0:(l.sf||3.1);
       const salesPrice=sf*cost; const isZeroPrice=!cost||cost===0;
       const cuttingPlan=ov.cutting_plan_layout_size!==undefined?ov.cutting_plan_layout_size:(l.cutting_plan_layout_size||"");
       const cutPlanQty=ov.cutting_plan_qty!==undefined?Number(ov.cutting_plan_qty)||0:(Number(l.cutting_plan_qty)||0);
       const cuttingUom=ov.cutting_plan_uom!==undefined?ov.cutting_plan_uom:(l.cutting_plan_uom||"");
-      return {...l,material_spec:spec,hasSpec,gradeOptions,selGrade,qty,uom,rate,cost,sf,salesPrice,isZeroPrice,cutting_plan_layout_size:cuttingPlan,cutting_plan_qty:cutPlanQty,cutting_plan_uom:cuttingUom};
+      return {...l,material_spec:spec,hasSpec,gradeOptions,selGrade,qty,uom,rate,castHow,cost,sf,salesPrice,isZeroPrice,cutting_plan_layout_size:cuttingPlan,cutting_plan_qty:cutPlanQty,cutting_plan_uom:cuttingUom};
     });
   },[lines,overrides,gradesBySpec,rateBySpecGrade]);
 
@@ -11951,7 +11964,8 @@ function Estimator({ user, masterData, sessionCompanyId, sessionCompany, onRefre
                 detailWithCuttingPlan&&h("td",{style:{padding:"8px 6px",verticalAlign:"top"}},h(LimitToListCombo,{master:{kind:"uom",where:"Quote — cutting plan unit"},value:l.cutting_plan_uom,onChange:v=>setOverride(l.id,"cutting_plan_uom",v),options:masterData.uoms||[],placeholder:"—",style:{...inputStyle,padding:"5px 6px",fontSize:12,width:85}})),
                 h("td",{style:{padding:"8px 6px",textAlign:"right",verticalAlign:"top"}},h("input",{type:"number",value:l.qty,onChange:e=>setOverride(l.id,"qty_required",e.target.value),style:{width:60,padding:"5px 6px",fontSize:12,textAlign:"right",border:"1px solid "+colors.border,borderRadius:4}})),
                 h("td",{style:{padding:"8px 6px",verticalAlign:"top"}},h(BrUomPick,{ shape:l.material_shape, value:l.uom, onChange:v=>setOverride(l.id,"uom",v), style:{width:65,padding:"5px 6px",fontSize:12,border:"1px solid "+colors.border,borderRadius:4} })),   // 2026-11-23T06:00:00Z
-                h("td",{style:{padding:"8px 6px",textAlign:"right",verticalAlign:"top"}},h("input",{type:"number",value:overrides[l.id]?.rate!==undefined?overrides[l.id].rate:l.rate,onChange:e=>setOverride(l.id,"rate",e.target.value),style:{width:76,padding:"5px 6px",fontSize:12,textAlign:"right",border:"1px solid "+colors.border,borderRadius:4}})),
+                h("td",{style:{padding:"8px 6px",textAlign:"right",verticalAlign:"top"}},h("input",{type:"number",value:overrides[l.id]?.rate!==undefined?overrides[l.id].rate:l.rate,onChange:e=>setOverride(l.id,"rate",e.target.value),style:{width:76,padding:"5px 6px",fontSize:12,textAlign:"right",border:"1px solid "+colors.border,borderRadius:4}}),
+                  l.castHow ? h("div",{"data-testid":"cast-how",title:l.castHow,style:{fontSize:10.5,color:colors.muted,marginTop:2,maxWidth:170,marginLeft:"auto",lineHeight:1.3}},"🧱 "+l.castHow+((cwWtOf(l)||{}).src==="Calculated"?" · weight calculated, not actual":"")) : null),   // 2026-12-06T10:00:00Z
                 h("td",{style:{padding:"8px 10px",textAlign:"right",fontWeight:700,verticalAlign:"top"}},fmtR(l.cost)),
                 h("td",{style:{padding:"8px 6px",textAlign:"right",verticalAlign:"top"}},h("input",{type:"number",step:"0.1",value:overrides[l.id]?.sf!==undefined?overrides[l.id].sf:l.sf,onChange:e=>setOverride(l.id,"sf",e.target.value),style:{width:52,padding:"5px 6px",fontSize:12,textAlign:"right",border:"1px solid "+colors.border,borderRadius:4}})),
                 h("td",{style:{padding:"8px 10px",textAlign:"right",fontWeight:700,verticalAlign:"top",color:colors.accent}},fmtR(l.salesPrice)),
@@ -21338,7 +21352,7 @@ function SavedEstimates({ autoFile, user, sessionCompany, openTarget, onConsumed
   const setLineGrade=(line,newGrade)=>{
     const key=line.reference_number+"-"+line.sl_no;
     const spec=getLineVal(line,"material_spec");
-    const hit=spec?rateBySpecGrade.get(spec+"||"+newGrade):null;
+    const hit=spec?castLineRate(rateBySpecGrade,{...line,material_shape:getLineVal(line,"material_shape"),uom:getLineVal(line,"uom")},spec,newGrade):null;   // 2026-12-06T10:00:00Z
     const autoRate=hit?hit.rate:0;
     setLineEdits(e=>({...e,[key]:{...e[key],grade:newGrade,rate:autoRate}}));
   };
@@ -21453,7 +21467,9 @@ function SavedEstimates({ autoFile, user, sessionCompany, openTarget, onConsumed
         const spec = getLineVal(line,"material_spec"); const grade = getLineVal(line,"grade");
         if(!spec||!grade) continue;
         let newRate = freshMap.get(spec+"||"+grade);
-        if(newRate===undefined && /^casting-/i.test(String(spec))) newRate = await castRateLive(spec, grade);   // 2026-12-05T09:00:00Z: series + grade, else the plain Casting rate
+        const cl = {...line,material_shape:getLineVal(line,"material_shape"),uom:getLineVal(line,"uom")};
+        if(/^casting-/i.test(String(spec)) && castIsShape(cl.material_shape) && !castIsKg(cl.uom)){ const v = await castLineRateLive(cl, spec, grade); if(v!==undefined) newRate = v; }   // 2026-12-06T10:00:00Z: from the weight
+        else if(newRate===undefined && /^casting-/i.test(String(spec))) newRate = await castRateLive(spec, grade);   // 2026-12-05T09:00:00Z: series + grade, else the plain Casting rate
         if(newRate===undefined) continue; // no current rate for this combo — leave it alone rather than zeroing it out
         if(await applyRefreshedLine(line, newRate)) changed++;
       }
@@ -21469,8 +21485,10 @@ function SavedEstimates({ autoFile, user, sessionCompany, openTarget, onConsumed
     const key = line.reference_number+"-"+line.sl_no;
     setRefreshingLinePrice(s=>({...s,[key]:true}));
     try{
-      const { data } = await sb.from("material_rates").select("rate").eq("material_spec",spec).eq("material_grade",grade).maybeSingle();
-      const lr = data ? (data.rate||0) : await castRateLive(spec, grade);   // 2026-12-05T09:00:00Z
+      const cl = {...line,material_shape:getLineVal(line,"material_shape"),uom:getLineVal(line,"uom")};
+      const castW = /^casting-/i.test(String(spec)) && castIsShape(cl.material_shape) && !castIsKg(cl.uom);   // 2026-12-06T10:00:00Z: from the weight
+      const { data } = castW ? { data:null } : await sb.from("material_rates").select("rate").eq("material_spec",spec).eq("material_grade",grade).maybeSingle();
+      const lr = castW ? await castLineRateLive(cl, spec, grade) : data ? (data.rate||0) : await castRateLive(spec, grade);   // 2026-12-05T09:00:00Z
       if(lr===undefined){ alert("No current rate found for this spec/grade — nothing to refresh."); return; }
       const changed = await applyRefreshedLine(line, lr);
       if(changed) await logAudit("UPDATE","estimate_lines",line.reference_number+"-"+line.item_sl_no,"Refreshed pricing on line "+line.sl_no+" ("+(line.component||"")+") to current material rate",user?.username||"unknown",null,null);
@@ -21628,7 +21646,7 @@ function SavedEstimates({ autoFile, user, sessionCompany, openTarget, onConsumed
     fetchAll("material_spec","material_spec").then(rows=>setAllSpecs(Array.from(new Set(rows.map(r=>r.material_spec).filter(Boolean))).sort()));
   };
   const loadRatesAndGrades = ()=>{
-    fetchAll("material_rates","material_spec,material_grade,rate,uom").then(rows=>{
+    Promise.all([fetchAll("material_rates","material_spec,material_grade,rate,uom"), cwLoadCache(true)]).then(([rows])=>{   // 2026-12-06T10:00:00Z: + casting weights
       const g=new Map(), r=new Map();
       rows.forEach(row=>{
         if(!row.material_spec||!row.material_grade) return;
@@ -21764,9 +21782,10 @@ function SavedEstimates({ autoFile, user, sessionCompany, openTarget, onConsumed
   const gradeOptions = useMemo(()=>addSpec?(gradesBySpec.get(addSpec)||[]):[],[gradesBySpec,addSpec]);
   const lookedUpRate = useMemo(()=>{
     if(!addSpec||!addGrade) return null;
-    const hit=rateBySpecGrade.get(addSpec+"||"+addGrade);
+    const bm=bomForModel.find(r=>r.component===addComponent&&(!addSubAssembly||r.sub_assembly===addSubAssembly));   // 2026-12-06T10:00:00Z: a casting part is priced from its weight
+    const hit=castLineRate(rateBySpecGrade,bm?{...bm,uom:addUom||bm.uom}:{model:addModel,component:addComponent,sub_assembly:addSubAssembly,material_shape:addShape,uom:addUom},addSpec,addGrade);
     return hit?hit.rate:null;
-  },[rateBySpecGrade,addSpec,addGrade]);
+  },[rateBySpecGrade,addSpec,addGrade,bomForModel,addComponent,addSubAssembly,addUom,addShape,addModel]);
   // STORED LINE COST IS A PER-UNIT FIGURE. It is qty_required x rate, with
   // the order quantity applied LATER, by whatever works out a total. Read
   // the data before changing this: every line in the live quotes is written
@@ -26017,7 +26036,9 @@ function SavedEstimates({ autoFile, user, sessionCompany, openTarget, onConsumed
                   const currentGrade=getLineVal(l,"grade")||"";
                   const currentRate=Number(getLineVal(l,"rate"))||0;
                   const gradeOptions=(gradesBySpec.get(currentSpec)||[]).map(g=>g.grade);
-                  const autoRate=currentSpec&&currentGrade?(rateBySpecGrade.get(currentSpec+"||"+currentGrade)||{rate:null}).rate:null;
+                  const castHit=currentSpec&&currentGrade?castLineRate(rateBySpecGrade,{...l,material_shape:getLineVal(l,"material_shape"),uom:getLineVal(l,"uom")},currentSpec,currentGrade):null;   // 2026-12-06T10:00:00Z
+                  const autoRate=castHit?castHit.rate:null;
+                  const castHowS=castHit&&castHit.how&&Math.abs(currentRate-castHit.rate)<0.005?castHit.how+(castHit.wt&&castHit.wt.src==="Calculated"?" · weight calculated, not actual":""):"";
                   const isManualRate=isDirty&&lineEdits[key]?.rate!==undefined&&autoRate!==null&&Number(lineEdits[key].rate)!==autoRate;
                   const qtyReqd=Number(getLineVal(l,"qty_required"))||0;
                   const qtyByOrder=qtyReqd*(orderQty||1);
@@ -26079,7 +26100,8 @@ function SavedEstimates({ autoFile, user, sessionCompany, openTarget, onConsumed
                           color:isManualRate?"#7a5000":autoRate!==null&&autoRate>0?"#085041":colors.text
                         }
                       }),
-                      isManualRate&&h("div",{style:{fontSize:9,color:"#b87333",marginTop:1}},"⚠ manual")
+                      isManualRate&&h("div",{style:{fontSize:9,color:"#b87333",marginTop:1}},"⚠ manual"),
+                      castHowS&&h("div",{"data-testid":"cast-how",title:castHowS,style:{fontSize:9.5,color:colors.muted,marginTop:1,maxWidth:170,lineHeight:1.3}},"🧱 "+castHowS)
                     ),
                     h("td",{style:{padding:"4px 5px"}},
                       h("input",{type:"number",step:"0.1",value:getLineVal(l,"sf")||3.1,onChange:e=>setLineEdit(l.reference_number,l.sl_no,"sf",e.target.value),onBlur:()=>saveLineEdit(l),style:{...inStyle(!!(lineEdits[key]?.sf)),width:48,textAlign:"right"}})
@@ -39219,6 +39241,7 @@ function FaqScreen(){
 // Manually maintained — a new entry is added here each time a new Index.html
 // is shipped, alongside the corresponding User Manual update. Super Admin only.
 const VERSION_HISTORY = [
+  { date:"6 Dec 2026", summary:"Built on 2026-12-06T10:00:00Z, on top of 2026-12-06T08:00:00Z. No SQL. CASTINGS — STAGE 1B. (1) PRICING FROM THE WEIGHT: a casting line in Nos on the Estimator, a quote or a Production BOM is priced from the weight in 🧱 Casting weights. If the model has its own piece price for the grade picked, that price is used, shared between the model\u2019s casting parts by weight. Otherwise rate = weight × density of the grade picked ÷ density of the grade it was weighed in × that grade\u2019s per-kg rate (series rate where the model has none). The line shows how it was worked out, and “weight calculated, not actual” where the weight is not yet weighed. Refresh price works the same way. Kg casting lines on older quotes keep qty × per-kg rate. Quotes already sent keep their prices. (2) GRADES: a casting model now offers every grade with a per-kg rate as well as its own piece-price grades. (3) CLONE: casting lines on a cloned BOM get the spec Casting-<new model> (added to the Spec master); their weights are copied but marked Calculated — not actual, with a History line saying where they came from; piece prices stay with the old model. Next (1C): GRN weight check, 5% check to the MD, per-kg rate change log, endorsement report." },
   { date:"6 Dec 2026", summary:"Built on 2026-12-06T08:00:00Z, on top of 2026-12-06T07:00:00Z. Needs SQL: structure_castings_1a_2026-12-06.sql. CASTINGS — STAGE 1A. (1) BOM ENTRY FORM: a casting line takes the weight per piece in kg (red *) and the grade it was weighed in (default ASTM A216 WCB); it is saved as 1 Nos with the badge “Entered in kg — saved as 1 Nos”. Then the app asks “Do you have piece rates for this casting?” — Yes opens a table of every cast grade with its per-kg rate, the worked-out piece rate (weight × density ratio × per-kg rate), your piece rate and the difference (over 5% flagged). Fill only the grades you have; one set of rate details for the whole table (date, vendor or General market change, who gave the rate — Purchase Engineer / Purchase Manager / Super Admin — and one proof screenshot, image only, showing who sent the price); a row ticked “Different source” gets its own. Saved as Nos rates for Casting-<Model> + grade; existing piece rates are read-only. (2) 🧱 CASTING WEIGHTS (Purchase › Masters and BOM): every casting line on the master BOMs with its weight, the grade it was weighed in and its source (Entered / Calculated weight — not actual / Actual — GRN), who and when, History, Piece rates; Edit for the Purchase Manager and Technical Head posts and Super Admins, with a reason. (3) 🔧 FILL MISSING WEIGHTS (Super Admin, one time): Kg lines — the quantity becomes the weight and the line 1 Nos; Nos lines — weight from the model\u2019s piece price ÷ the same grade\u2019s per-kg rate, marked Calculated; Excel of every line. (4) The health alarm no longer calls the Data backup screen or a running one-time tool a runaway loop. Next (1B): pricing any grade from the weight at Quote and Production BOM, and clone." },
   { date:"6 Dec 2026", summary:"Built on 2026-12-06T07:00:00Z, on top of 2026-12-06T06:00:00Z. No SQL. GRADE MERGE FIX: it stopped at the first grade to delete (“Not specified (FSS)”) because the database will not delete a grade that old lines still carry. Now the rates of a deleted grade are removed first, and where old lines (POs, procurement items …) still carry the name, the grade is retired instead of deleted — off every pick list, the old lines keep their name, nothing is left without its grade. Nothing had changed when it stopped; press Run again." },
   { date:"6 Dec 2026", summary:"Built on 2026-12-06T06:00:00Z, on top of 2026-12-06T05:00:00Z. No new SQL (structure_grade_merge_2026-12-06.sql from 05:00). GRADE MERGE: the tool now shows on this site too, with this site's own approved map (full names by shape; “Not specified (FSS)” and “-” grades deleted with their rates; Coating → Paint; forged grades on plate kept; higher rate kept where two names meet on the same spec unless the units differ). Run it once from Setup › Raw material › Material specs." },
@@ -73867,10 +73890,12 @@ function castWrap(gbs, rbsg, rows){
   rbsg.get = (k)=>{ const v = rg(k); if(v!==undefined) return v; const i = String(k).indexOf("||"); return i<0 ? undefined : fb(String(k).slice(0,i), String(k).slice(i+2)); };
   rbsg.has = (k)=> rh(k) || rbsg.get(k)!==undefined;
   const gg = gbs.get.bind(gbs), gh = gbs.has.bind(gbs);
-  gbs.get = (spec)=>{ const own = gg(spec); if((own && own.length) || !/^casting-/i.test(String(spec||"").trim())) return own;
+  gbs.get = (spec)=>{ const own = gg(spec); if(!/^casting-/i.test(String(spec||"").trim())) return own;
+    // 2026-12-06T10:00:00Z: a casting model offers every grade with a per-kg rate, beside its own piece prices
+    const ownG = new Set((own||[]).map(x=>x.grade));
     const s = castSeriesOf(spec); const names = new Set(Object.keys((s && ser[s]) || {}).concat(Object.keys(gen)));
-    const out = Array.from(names).sort().map(g=>{ const v = fb(spec, g); return v ? { grade:g, rate:v.rate, uom:v.uom } : null; }).filter(Boolean);
-    return out.length ? out : own; };
+    const out = Array.from(names).filter(g=>!ownG.has(g)).sort().map(g=>{ const v = fb(spec, g); return v ? { grade:g, rate:v.rate, uom:v.uom } : null; }).filter(Boolean);
+    const all = (own||[]).concat(out); return all.length ? all : own; };
   gbs.has = (spec)=> gh(spec) || !!((gbs.get(spec)||[]).length);
   gbs.__cast = true;
 }
@@ -73879,6 +73904,64 @@ async function castRateLive(spec, grade){
   if(!/^casting-/i.test(String(spec||"").trim())) return undefined;
   const rows = await fetchPaged(()=>sb.from("material_rates").select("material_spec,material_grade,rate,uom").ilike("material_spec","casting%"));
   const g = new Map(), r = new Map(); castWrap(g, r, rows||[]); const v = r.get(spec+"||"+grade); return v ? v.rate : undefined;
+}
+// 2026-12-06T10:00:00Z: CASTINGS 1B — a casting line in Nos is priced from its weight.
+// Weight and the grade it was weighed in come from the master BOM (🧱 Casting weights) — one place, no copy on quote lines.
+// Own piece price for the grade → shared between the model's casting parts by weight. Else weight × density(grade)/density(weighed grade) × per-kg rate.
+// Kg lines (old quotes) keep qty × per-kg rate, as before.
+let CW_CACHE = null;
+const cwK = (...a)=> a.map(x=>String(x==null?"":x).trim().toLowerCase().replace(/\s+/g," ")).join("|");
+async function cwLoadCache(force){
+  if(CW_CACHE && !force && Date.now()-CW_CACHE.at < 120000) return CW_CACHE;
+  const line = new Map(), model = new Map();
+  try{
+    const rows = await fetchPaged(()=>sb.from("bom").select("model,component,sub_assembly,material_shape,cast_wt_kg,cast_wt_grade,cast_wt_src").ilike("material_shape","%cast%"));
+    (rows||[]).filter(b=>castIsShape(b.material_shape) && cwN(b.cast_wt_kg)>0).forEach(b=>{
+      const v = { kg:cwN(b.cast_wt_kg), grade:b.cast_wt_grade||CW_DEF_GRADE, src:b.cast_wt_src||"" };
+      line.set(cwK(b.model,b.component,b.sub_assembly), v);
+      const m = model.get(cwK(b.model)) || { total:0, n:0 }; m.total += v.kg; m.n++; model.set(cwK(b.model), m); });
+  }catch(e){ console.warn("casting weights", e); }
+  try{ await mrDensity(CW_DEF_GRADE); }catch(e){}   // fills the density cache from the Grades master
+  CW_CACHE = { at:Date.now(), line, model }; return CW_CACHE;
+}
+function cwDens(grade){
+  const g = String(grade||"").trim().toLowerCase();
+  if(typeof MRD_CACHE!=="undefined" && MRD_CACHE && MRD_CACHE[g]) return MRD_CACHE[g];
+  if(/inconel|625|n06625/.test(g)) return 8.44; if(/monel|n04400/.test(g)) return 8.8; if(/825|n08825/.test(g)) return 8.14;
+  if(/bronze|b61|b62|b148|c958|c955|c962/.test(g)) return 8.8; if(/duplex|2205|31803|32750|32760|a995|a890/.test(g)) return 7.8;
+  if(/a126|cast iron|is 210/.test(g)) return 7.2; if(/a536|ductile/.test(g)) return 7.1;
+  if(/ss|304|316|310|321|347|a240|a312|a351|stainless|cf8|cf3|cn7m/.test(g)) return 7.93; return 7.85;
+}
+// the weight of a casting line: on the line itself (master BOM), else the master BOM line with the same model / part
+function cwWtOf(line){
+  if(!line) return null; const C = CW_CACHE; const m = C ? C.model.get(cwK(line.model)) : null;
+  if(cwN(line.cast_wt_kg)>0) return { kg:cwN(line.cast_wt_kg), grade:line.cast_wt_grade||CW_DEF_GRADE, src:line.cast_wt_src||"", total:m?m.total:cwN(line.cast_wt_kg), n:m?m.n:1 };
+  const v = C ? C.line.get(cwK(line.model,line.component,line.sub_assembly)) : null;
+  return v ? { ...v, total:m?m.total:v.kg, n:m?m.n:1 } : null;
+}
+// rate of one line: same shape as rateBySpecGrade.get (rate, uom), plus .how for castings priced from weight
+function castLineRate(rbsg, line, spec, grade){
+  const hit = rbsg ? rbsg.get(spec+"||"+grade) : undefined;
+  if(!line || !/^casting-/i.test(String(spec||"").trim()) || !castIsShape(line.material_shape) || castIsKg(line.uom)) return hit;
+  const w = cwWtOf(line); if(!w || !(w.kg>0)) return hit;
+  const r2 = (v)=> Math.round(v*100)/100;
+  if(hit && !hit.cast && cwN(hit.rate)>0 && !castIsKg(hit.uom)){
+    const share = w.total>0 ? w.kg/w.total : 1/(w.n||1);
+    return { rate:r2(cwN(hit.rate)*share), uom:"Nos", how:"piece price "+cwN(hit.rate)+(share<1?" × "+w.kg+"/"+r2(w.total)+" kg (this part's share)":""), wt:w };
+  }
+  if(hit && cwN(hit.rate)>0 && castIsKg(hit.uom)){
+    const d0 = cwDens(w.grade), d1 = cwDens(grade); const kg = w.kg*d1/d0;
+    return { rate:r2(kg*cwN(hit.rate)), uom:"Nos", how:w.kg+" kg ("+w.grade+")"+(Math.abs(d1-d0)>1e-9?" × "+d1+"/"+d0:"")+" × "+cwN(hit.rate)+"/kg"+(hit.cast?" ("+hit.cast+")":""), wt:w };
+  }
+  return hit;
+}
+// a casting line's live rate for Refresh price
+async function castLineRateLive(line, spec, grade){
+  const rows = await fetchPaged(()=>sb.from("material_rates").select("material_spec,material_grade,rate,uom").ilike("material_spec","casting%"));
+  const g = new Map(), r = new Map();
+  (rows||[]).forEach(x=>{ if(!x.material_spec||!x.material_grade) return; if(!g.has(x.material_spec)) g.set(x.material_spec,[]); g.get(x.material_spec).push({ grade:x.material_grade, rate:x.rate||0, uom:x.uom||"" }); r.set(x.material_spec+"||"+x.material_grade,{ rate:x.rate||0, uom:x.uom||"" }); });
+  castWrap(g, r, rows||[]); await cwLoadCache(true);
+  const v = castLineRate(r, line, spec, grade); return v ? v.rate : undefined;
 }
 // a new casting spec goes into the Spec master the same way the bulk-upload screen adds one
 async function castEnsureSpec(spec, who){
