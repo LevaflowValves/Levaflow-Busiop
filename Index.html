@@ -77,7 +77,7 @@ td:hover > .hoverPeekPop { display:block; }
 // sessionStorage guard prevents a reload loop if version.txt is ever
 // missing, unreachable, or the network is offline.
 (function(){
-  var APP_BUILD_VERSION = "2026-12-06T06:00:00Z";
+  var APP_BUILD_VERSION = "2026-12-06T08:00:00Z";
   // Published so the app can read it — issue reports record the build they
   // were raised on, which answers a good share of them outright. ONE source:
   // declaring a second copy in the app script would drift on the first build
@@ -4212,6 +4212,7 @@ function MenuTabs({ user, active, onChange, onRefresh, compact }) {
       if(sees("quotes_report")){ addSub("Sales", "Quotes", { key:"disc_report", label:"Discounts — quoted vs ordered" }); addSub("CRM", "Funnel", { key:"disc_report_c", label:"Discounts — quoted vs ordered" }); } }   // 2026-11-26T03:30:00Z
     addSub("Accounts", "Billing", { key:"order_flow_acc", label:"⟶ Order flow" });
     addSub("Accounts", "Billing", { key:"os_gateways_acc", label:"🚪 Gateways" });   // 2026-11-21T09:00:00Z
+    addSub("Purchase", "Masters", { key:"cast_weights", label:"🧱 Casting weights" }); addSub("BOM", "BOM", { key:"cast_weights_b", label:"🧱 Casting weights" });   // 2026-12-06T08:00:00Z
     if(holds("purchase_manager")){ addSub("Purchase", "Procurement", { key:"order_flow_pur", label:"⟶ Order flow" }); addSub("Purchase", "Procurement", { key:"os_gateways_pur", label:"🚪 Gateways" }); }
     if(holds("production_manager")){ addSub("Production", "Progress", { key:"order_flow_pm", label:"⟶ Order flow" }); addSub("Production", "Progress", { key:"os_gateways_pm", label:"🚪 Gateways" }); } }
   { const rg = rptRegroup(visibleGroups); visibleGroups.length = 0; rg.forEach(g=>visibleGroups.push(g)); }   // 2026-11-25T04:00:00Z: 📊 Reports, the last menu in every tab
@@ -4492,6 +4493,7 @@ function BomEntryForm({ onGoToTab, user }) {
   const [masterData, setMasterData] = useState(null);
   const [loadingMasters, setLoadingMasters] = useState(true);
   const [newRowDraft, setNewRowDraft] = useState({});
+  const [cwPr, setCwPr] = useState(null);   // 2026-12-06T08:00:00Z: piece rates for a casting model
   const [savingNew, setSavingNew] = useState(false);
   const [msg, setMsg] = useState("");
   const [modelNotFoundPrompt, setModelNotFoundPrompt] = useState(false);
@@ -5005,8 +5007,13 @@ function BomEntryForm({ onGoToTab, user }) {
         qty_required:Number(newRowDraft.qty_required)||0, uom:newRowDraft.uom||"",
       };
       if(castIsShape(payload.material_shape)){ payload.material_spec = castSpecFor(payload.model); await castEnsureSpec(payload.material_spec, user?.username); }   // 2026-12-05T09:00:00Z
+      const isCast = castIsShape(payload.material_shape);   // 2026-12-06T08:00:00Z: castings — always 1 Nos, weight in kg mandatory
+      if(isCast){ const kg = Number(newRowDraft.cast_wt_kg)||0; if(!(kg>0)){ setMsg("Casting: the weight per piece in kg is mandatory."); setSavingNew(false); return; }
+        Object.assign(payload, { qty_required:1, uom:"Nos", cast_wt_kg:kg, cast_wt_grade:(newRowDraft.cast_wt_grade||CW_DEF_GRADE).trim(), cast_wt_src:"Entered", cast_wt_by:(user?.employee_name||user?.username||""), cast_wt_at:new Date().toISOString() }); }
       const { data, error:err } = await sb.from("bom").insert(payload).select().single();
-      if(err) throw err;
+      if(err) throw new Error(isCast && /cast_wt/.test(err.message||"") ? "Run "+CW_SQL+" first." : err.message);
+      if(isCast){ try{ await sb.from("cast_wt_hist").insert({ bom_id:data.id, model:data.model, old_kg:null, new_kg:payload.cast_wt_kg, grade:payload.cast_wt_grade, src:"Entered", by_name:payload.cast_wt_by, at:payload.cast_wt_at, note:"new BOM line" }); }catch(e){}
+        setTimeout(async()=>{ const v = await svDialog({ tone:"g", title:"Casting saved — "+data.model, lines:["Do you have piece rates for this casting?"], note:"Yes opens a table of every cast grade: fill only the grades you have a price for, with one proof screenshot. No: the app prices every grade from the weight.", buttons:[{ t:"No", v:"no" }, { t:"Yes", v:"yes" }] }); if(v==="yes") setCwPr(data.model); }, 50); }
       setSubRows(r=>[...r,data]);
       setNewRowDraft({model:newRowDraft.model, item:newRowDraft.item});
       if(!allModels.includes(newRowDraft.model)) setAllModels(m=>[...m,newRowDraft.model].sort(naturalCompare));
@@ -5125,6 +5132,7 @@ function BomEntryForm({ onGoToTab, user }) {
 
   return h("div",{style:{padding:"20px 24px"}},
     h("div",{style:{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:16}},
+      cwPr ? h(CastPieceRateModal,{ model:cwPr, user, onClose:()=>setCwPr(null) }) : null,
       h("h2",{style:{margin:0,fontSize:18,fontWeight:700}},"BOM Entry Form"),
       h("div",{style:{display:"flex",gap:8}},
         h("button",{"data-testid":"bf-btn",onClick:()=>setBfOpen(true),style:{...btnPrimary,fontWeight:600}},"🔍 Check available BOMs"),
@@ -5259,8 +5267,12 @@ function BomEntryForm({ onGoToTab, user }) {
               h("td",{style:{padding:"4px 6px"}},h("input",{value:newRowDraft.cutting_plan_layout_size||"",onChange:e=>setDraft("cutting_plan_layout_size",e.target.value),onDoubleClick:()=>handleCuttingPlanDoubleClick(newRowDraft,setDraft),style:{...iStyle},placeholder:"Cutting Plan"})),
               h("td",{style:{padding:"4px 6px"}},h("input",{type:"number",value:newRowDraft.cutting_plan_qty||"",onChange:e=>setDraft("cutting_plan_qty",e.target.value),style:{...iStyle,textAlign:"right"},placeholder:"Cut Plan Qty"})),
               h("td",{style:{padding:"4px 6px"}},sel(newRowDraft.cutting_plan_uom,v=>setDraft("cutting_plan_uom",v),masterData.uoms.map(r=>r.uom),"Cutting UOM")),
-              h("td",{style:{padding:"4px 6px"}},h("input",{type:"number",value:newRowDraft.qty_required||"",onChange:e=>setDraft("qty_required",e.target.value),style:{...iStyle,textAlign:"right"},placeholder:"Qty"})),
-              h("td",{style:{padding:"4px 6px"}},sel(newRowDraft.uom,v=>setDraft("uom",v),brUomsFor(newRowDraft.material_shape, masterData.uoms.map(r=>r.uom)),"UOM")),
+              castIsShape(newRowDraft.material_shape)   // 2026-12-06T08:00:00Z: castings — weight (kg) + the grade it was weighed in; saved as 1 Nos
+                ? h("td",{style:{padding:"4px 6px"}},h("input",{type:"number","data-testid":"cw-kg",value:newRowDraft.cast_wt_kg||"",onChange:e=>setDraft("cast_wt_kg",e.target.value),style:{...iStyle,textAlign:"right",borderColor:"#c00"},placeholder:"Weight kg *",title:"Weight per piece in kg (mandatory). The line is saved as 1 Nos; the app works out the price of any grade from this weight."}))
+                : h("td",{style:{padding:"4px 6px"}},h("input",{type:"number",value:newRowDraft.qty_required||"",onChange:e=>setDraft("qty_required",e.target.value),style:{...iStyle,textAlign:"right"},placeholder:"Qty"})),
+              castIsShape(newRowDraft.material_shape)
+                ? h("td",{style:{padding:"4px 6px"}},h("input",{value:newRowDraft.cast_wt_grade!=null?newRowDraft.cast_wt_grade:CW_DEF_GRADE,onChange:e=>setDraft("cast_wt_grade",e.target.value),style:{...iStyle},placeholder:"Weighed in grade *",title:"The grade this weight is for (default WCB)"}),h("div",{style:{fontSize:10.5,color:"#8a6100",whiteSpace:"nowrap"}},"Entered in kg — saved as 1 Nos"))
+                : h("td",{style:{padding:"4px 6px"}},sel(newRowDraft.uom,v=>setDraft("uom",v),brUomsFor(newRowDraft.material_shape, masterData.uoms.map(r=>r.uom)),"UOM")),
               h("td",{style:{padding:"4px 6px",position:"sticky",right:0,background:"#fbf6e8",boxShadow:"-2px 0 4px rgba(0,0,0,0.08)"}},h("button",{onClick:saveNewRow,disabled:savingNew,style:{...btnPrimary,padding:"6px 12px",fontSize:12}},savingNew?"…":"Add row"))
             )
           )
@@ -39207,6 +39219,8 @@ function FaqScreen(){
 // Manually maintained — a new entry is added here each time a new Index.html
 // is shipped, alongside the corresponding User Manual update. Super Admin only.
 const VERSION_HISTORY = [
+  { date:"6 Dec 2026", summary:"Built on 2026-12-06T08:00:00Z, on top of 2026-12-06T07:00:00Z. Needs SQL: structure_castings_1a_2026-12-06.sql. CASTINGS — STAGE 1A. (1) BOM ENTRY FORM: a casting line takes the weight per piece in kg (red *) and the grade it was weighed in (default ASTM A216 WCB); it is saved as 1 Nos with the badge “Entered in kg — saved as 1 Nos”. Then the app asks “Do you have piece rates for this casting?” — Yes opens a table of every cast grade with its per-kg rate, the worked-out piece rate (weight × density ratio × per-kg rate), your piece rate and the difference (over 5% flagged). Fill only the grades you have; one set of rate details for the whole table (date, vendor or General market change, who gave the rate — Purchase Engineer / Purchase Manager / Super Admin — and one proof screenshot, image only, showing who sent the price); a row ticked “Different source” gets its own. Saved as Nos rates for Casting-<Model> + grade; existing piece rates are read-only. (2) 🧱 CASTING WEIGHTS (Purchase › Masters and BOM): every casting line on the master BOMs with its weight, the grade it was weighed in and its source (Entered / Calculated weight — not actual / Actual — GRN), who and when, History, Piece rates; Edit for the Purchase Manager and Technical Head posts and Super Admins, with a reason. (3) 🔧 FILL MISSING WEIGHTS (Super Admin, one time): Kg lines — the quantity becomes the weight and the line 1 Nos; Nos lines — weight from the model\u2019s piece price ÷ the same grade\u2019s per-kg rate, marked Calculated; Excel of every line. (4) The health alarm no longer calls the Data backup screen or a running one-time tool a runaway loop. Next (1B): pricing any grade from the weight at Quote and Production BOM, and clone." },
+  { date:"6 Dec 2026", summary:"Built on 2026-12-06T07:00:00Z, on top of 2026-12-06T06:00:00Z. No SQL. GRADE MERGE FIX: it stopped at the first grade to delete (“Not specified (FSS)”) because the database will not delete a grade that old lines still carry. Now the rates of a deleted grade are removed first, and where old lines (POs, procurement items …) still carry the name, the grade is retired instead of deleted — off every pick list, the old lines keep their name, nothing is left without its grade. Nothing had changed when it stopped; press Run again." },
   { date:"6 Dec 2026", summary:"Built on 2026-12-06T06:00:00Z, on top of 2026-12-06T05:00:00Z. No new SQL (structure_grade_merge_2026-12-06.sql from 05:00). GRADE MERGE: the tool now shows on this site too, with this site's own approved map (full names by shape; “Not specified (FSS)” and “-” grades deleted with their rates; Coating → Paint; forged grades on plate kept; higher rate kept where two names meet on the same spec unless the units differ). Run it once from Setup › Raw material › Material specs." },
   { date:"6 Dec 2026", summary:"Built on 2026-12-06T05:00:00Z, on top of 2026-12-05T13:00:00Z. Needs SQL: structure_grade_merge_2026-12-06.sql. 🔧 GRADE MERGE (Setup › Raw material › Material specs, Super Admin, one time — replaces the Casting tool, which was never run): grade names become the full designations by shape from the approved map (A240 plate, A479 bar, A182 forgings, A312/A790 pipe, A403/A234 fittings, A193/A194 fasteners, A351/A216 castings) across the grade master, rates, rate history, vendor rates, quotes not yet sent, procurement items, PO lines, GRN items and tags. Old names are retired — off every pick list, old records keep them; forged grades on plate are kept. Deleted: Not specified (FSS) under Angle, Casting, Forging and “-” under BOX, Ball Valve, Cable, with their rates. PVDF → Plastic, Make- ABB(OR) Equvalent → DP Transmitter, Coating → Paint everywhere (masters, rates, master BOMs, draft quotes). Cap gets ASTM A234 WPB and A403 WP304/304L/316/316L; Cartridge gets Pleated PP and Pleated SS 316. 112 procurement items with dirty data deleted; PO/0601/26-27 Orifice line → ASTM A240 Type 316. Where two names meet on the same shape + spec, the HIGHER rate is kept — Excel of the rate merges in the tool. Sent quotes, OAs and the saved quote copies are not touched. PDFs: a forged grade on plate prints “ - Plate” on the PO, Purchase BOM, GRN and Production BOM PDFs; customer documents print the grade as it is. INTEGRITY: new check “integrity_grades” — a grade on a rate or on a new PO/GRN line that is not in the grade master (orphan), and an active grade with no rate and no use (widow); runs with “Run the check now” and nightly where the database scheduler is on." },
   { date:"5 Dec 2026", summary:"Built on 2026-12-05T13:00:00Z, on top of 2026-12-05T10:00:00Z. No SQL. PI BUILD 2 — PAYMENT MILESTONES AND PIs. (1) BALANCE PI: the balance (final PI before despatch) now asks the total less what was received AND less the milestones claimed later on the tax invoice (against invoice, retention) — each shows as its own “Less: … (claimed later on the tax invoice)” line on the screen and the PI PDF. Before, a 20% retention after delivery went onto the final PI too. Applies to every PI made from now, old OAs included; PIs already issued keep their amount (none was affected). (2) NEVER A MINUS PI: a PI of any kind that comes out below zero cannot be issued, and a milestone showing more money received than the whole milestone is worth in the order's currency blocks the PI with “the receipt is probably in INR” — shown in red on the PI screen as soon as it happens. (3) CURRENCY: the payment milestones panel says which currency its amounts are in (the PO currency on the OA, else the quote's, else a PI's) and labels Claimed and Received with it; money received before the app is entered in that currency, not INR. (4) PAYMENT TERM CHECK: the milestones panel warns when the % in the OA's payment term differ from the milestones (e.g. term 40/50/10, milestones 40/40/20); Accounts › Proforma Invoices lists every open OA where they differ (“Milestones differ from the payment term”)." },
@@ -64253,6 +64267,7 @@ function App() {
     tab==="quotes_report_q"?h(QuotesReportScreen,{user:uTab,initialFilters:dashboardDrillFilters,onOpenContract:openContract,onOpenQuote:(ref,slNo)=>{setCameFromQuotesReport(true); setQuoteToOpen({reference_number:ref,item_sl_no:slNo});setTab("saved");}}):
     tab==="crm_dashboards"?h(CrmDashboardsScreen,{user:uTab,onDrillToQuotesReport:(f)=>{setDashboardDrillFilters(f); setTab("quotes_report");},onOpenQuote:(ref,slNo)=>{setQuoteToOpen({reference_number:ref,item_sl_no:slNo});setTab("saved");},onGoToTab:setTab}):
     tab==="bom_form"?h(BomEntryForm,{onGoToTab:setTab,user:uTab}):
+    (tab==="cast_weights"||tab==="cast_weights_b")?h(CastWeightsScreen,{user:uTab}):
     tab==="customer_bulk_upload"?h(CustomerBulkUpload,{user:uTab}):
     tab==="customer_insights"?h(CustomerInsightsScreen,{user}):
     tab==="purchase_owners"?h(PurchaseOwnersScreen,{user}):
@@ -72489,7 +72504,7 @@ function hwCheck(){
     // 2026-11-27T09:00:00Z: a loop keeps going — raise only when the minute before was busy too. One heavy action (opening a big screen,
     // ↻ Refresh, switching company) is a burst, not a loop, and no longer raises the alarm.
     const trail = (window.__tabTrail||[]).filter(x=>Date.now()-x.at < 180e3).map(x=>x.tab);
-    if(up > 180e3 && n60 > HW_T.loopN && nPrev > HW_T.loopN*0.6) hwRaise("loop", "Runaway load — one screen in a loop", "This browser made "+n60+" requests in the last minute and "+nPrev+" the minute before (normal is well under 100). Screen: "+String(window.__curTab||"—")+(trail.length>1?" (screens in the last 3 min: "+trail.join(" → ")+")":"")+".", "Close and reopen the app on this computer. Send the incident report to Claude to find the loop.", { n60, top:hwTop(60e3, null, 8) });
+    if(up > 180e3 && n60 > HW_T.loopN && nPrev > HW_T.loopN*0.6 && String(window.__curTab||"")!=="data_backup" && !(window.__hwQuiet && Date.now()-window.__hwQuiet < 180e3)) hwRaise("loop", "Runaway load — one screen in a loop", "This browser made "+n60+" requests in the last minute and "+nPrev+" the minute before (normal is well under 100). Screen: "+String(window.__curTab||"—")+(trail.length>1?" (screens in the last 3 min: "+trail.join(" → ")+")":"")+".", "Close and reopen the app on this computer. Send the incident report to Claude to find the loop.", { n60, top:hwTop(60e3, null, 8) });
   }catch(e){}
   hwFlush(); hwPoll(); }
 if(!window.__hwTimer) window.__hwTimer = setInterval(hwCheck, 15000);
@@ -73979,6 +73994,205 @@ async function castToolRun(me, P){
   await logAudit("UPDATE","casting_tool","done","Casting tool run — "+L.length+" change(s); "+sentLeft+" casting line(s) on sent quotes left alone", me, null, { counts:cnt, sent_left:sentLeft, at:now });
   return { L, cnt, sentLeft };
 }
+// 2026-12-06T08:00:00Z: CASTINGS 1A — weight on the master BOM casting line (kg + the grade it was weighed in), piece rates for a model
+// (one proof screenshot for the table), Casting weights chart (Purchase / BOM) with history, and the one-time weight fill tool.
+// Needs structure_castings_1a_2026-12-06.sql. The live conversion at Quote / Production BOM, GRN weight check, 5% MD check and the
+// endorsement report come in 1B / 1C.
+const CW_SQL = "structure_castings_1a_2026-12-06.sql";
+const CW_DEF_GRADE = "ASTM A216 WCB";
+function cwN(v){ const n = Number(v); return isFinite(n) ? n : 0; }
+function cwMoney(v){ return (Math.round(cwN(v)*100)/100).toLocaleString("en-IN"); }
+function cwCanEdit(user){ if(!user) return false; if(user.role==="super_admin") return true; const n = user.employee_name || user.username;
+  return postHas("purchase_manager", n) || postHas("technical_head", n); }
+function cwGivers(){ const s = new Set(); ["purchase_engineer","purchase_manager"].forEach(k=>(postHolders(k)||[]).forEach(n=>n && s.add(n))); return Array.from(s).sort(); }
+// every casting grade with a per-kg rate for this model's spec (own → series → plain "Casting"), and the model's own piece prices
+async function cwGradeTable(model){
+  const spec = castSpecFor(model);
+  const rows = await fetchPagedStrict(()=>sb.from("material_rates").select("id,material_shape,material_spec,material_grade,rate,uom").ilike("material_spec","casting%"));
+  const rowsKg = rows.filter(x=>!(x.material_spec===spec && !castIsKg(x.uom)));   // the model's own piece prices are not per-kg rates
+  const g = new Map(), r = new Map(); rowsKg.forEach(x=>{ if(!x.material_spec||!x.material_grade) return; if(!g.has(x.material_spec)) g.set(x.material_spec,[]); g.get(x.material_spec).push({ grade:x.material_grade, rate:x.rate, uom:x.uom }); r.set(x.material_spec+"||"+x.material_grade,{ rate:x.rate, uom:x.uom, id:x.id }); });
+  const own = rows.filter(x=>x.material_spec===spec);
+  const kg = {};
+  rows.filter(x=>castIsShape(x.material_shape) && castIsKg(x.uom) && x.material_grade).forEach(x=>{ kg[x.material_grade] = kg[x.material_grade] || null; });
+  castWrap(g, r, rowsKg);
+  Object.keys(kg).forEach(gr=>{ const own1 = own.find(x=>x.material_grade===gr && castIsKg(x.uom)); const v = own1 ? { rate:own1.rate } : r.get(spec+"||"+gr); kg[gr] = v && cwN(v.rate)>0 && (!v.uom || castIsKg(v.uom)) ? cwN(v.rate) : null; });
+  const piece = {}; own.filter(x=>!castIsKg(x.uom) && x.material_grade).forEach(x=>{ piece[x.material_grade] = { rate:cwN(x.rate), id:x.id }; });
+  const grades = Array.from(new Set(Object.keys(kg).filter(k=>kg[k]).concat(Object.keys(piece)))).sort();
+  return { spec, kg, piece, grades };
+}
+async function cwFileB64(file){ return await new Promise((ok, bad)=>{ const fr = new FileReader(); fr.onload = ()=>ok(String(fr.result||"")); fr.onerror = bad; fr.readAsDataURL(file); }); }
+// ---------- piece rates for a model: one table, one proof ----------
+function CastPieceRateModal({ model, user, onClose }){
+  const [lines,setLines] = useState(null); const [T,setT] = useState(null); const [dens,setDens] = useState({}); const [err,setErr] = useState("");
+  const [inp,setInp] = useState({}); const [diff,setDiff] = useState({}); const [vendors,setVendors] = useState([]);
+  const [d,setD] = useState({ date:new Date().toISOString().slice(0,10), src:"vendor", vendor:"", giver:"", proof:"" }); const [busy,setBusy] = useState(false); const [saved,setSaved] = useState(false);
+  useEffect(()=>{ (async()=>{ try{
+      const { data, error } = await sb.from("bom").select("*").eq("model", model); if(error) throw error;
+      const L = (data||[]).filter(b=>castIsShape(b.material_shape)); setLines(L);
+      const t = await cwGradeTable(model); setT(t);
+      const dd = {}; for(const gname of t.grades.concat(L.map(l=>l.cast_wt_grade||CW_DEF_GRADE))) dd[gname] = await mrDensity(gname); setDens(dd);
+      const v = await sb.from("vendor_tbl").select("vendor_name").eq("is_archived",false).order("vendor_name"); setVendors((v.data||[]).map(x=>x.vendor_name));
+    }catch(e){ setErr(String(e.message||e)); } })(); },[model]);
+  const W = (lines||[]).reduce((s,l)=>s+cwN(l.cast_wt_kg),0);
+  const wg = ((lines||[]).find(l=>l.cast_wt_grade)||{}).cast_wt_grade || CW_DEF_GRADE;
+  const worked = (gname)=>{ if(!T || !(T.kg[gname]>0) || !(W>0)) return null; const d0 = dens[wg]||7.85, d1 = dens[gname]||7.85; return W*(d1/d0)*T.kg[gname]; };
+  const pct = (gname)=>{ const w = worked(gname), v = cwN(inp[gname]); if(!(w>0) || !(v>0)) return null; return (v-w)/w*100; };
+  const entered = Object.keys(inp).filter(k=>cwN(inp[k])>0 && !(T && T.piece[k]));
+  const save = async()=>{
+    if(!entered.length) return alert("Enter at least one piece rate.");
+    if(!d.date) return alert("Date of the rate is mandatory.");
+    if(d.src==="vendor" && !d.vendor) return alert("Pick the vendor, or choose General market change.");
+    if(!d.giver) return alert("Who gave the rate is mandatory.");
+    if(!d.proof) return alert("The proof screenshot is mandatory.");
+    for(const k of entered){ const o = diff[k]; if(o){ if(o.src==="vendor" && !o.vendor) return alert(k+": pick its vendor."); if(!o.giver) return alert(k+": who gave it?"); if(!o.proof) return alert(k+": its screenshot is mandatory."); } }
+    setBusy(true);
+    try{
+      const me = user.employee_name || user.username;
+      for(const k of entered){ const o = diff[k] || d; const rate = cwN(inp[k]);
+        const ins = await sb.from("material_rates").insert({ material_shape:"Casting", material_spec:T.spec, material_grade:k, rate, uom:"Nos", spec_grade:(T.spec+" "+k).trim(), created_by:me }).select("id").single();
+        if(ins.error) throw new Error(k+": "+ins.error.message);
+        const id = ins.data.id; const vend = o.src==="vendor" ? o.vendor : "General market change";
+        try{ await sb.from("material_rate_vendor_tbl").insert({ rate_id:id, material_shape:"Casting", material_spec:T.spec, material_grade:k, uom:"Nos", vendor_name:vend, rate_in_uom:rate, came_by:"BOM entry", rate_date:o.date||d.date }); }catch(e){}
+        const p = await sb.from("rate_proof_tbl").insert({ rate_id:id, material_spec:T.spec, material_grade:k, rate, uom:"Nos", rate_date:o.date||d.date, source:vend, given_by:o.giver, made_by:me, proof_img:o.proof, pct_vs_kg:pct(k) });
+        if(p.error) throw new Error(/rate_proof_tbl|relation|schema cache/i.test(p.error.message||"") ? "Run "+CW_SQL+" first." : p.error.message);
+        await logAudit("INSERT","material_rates",String(id),"Casting piece rate "+T.spec+" · "+k+" = "+rate+" Nos (given by "+o.giver+", "+vend+")",me); }
+      setSaved(true); appToast("✓ "+entered.length+" piece rate(s) saved for "+model);
+    }catch(e){ alert("Not saved: "+(e.message||e)); }
+    setBusy(false); };
+  const td = { padding:"4px 8px", borderBottom:"1px solid #efede5", fontSize:12.5 };
+  const proofBox = (val, set)=> h("div",null,
+    h("input",{type:"file",accept:"image/*","data-testid":"cw-proof",onChange:async e=>{ const f = e.target.files && e.target.files[0]; if(!f) return; if(!/^image\//.test(f.type)) return alert("An image only."); if(f.size>3e6) return alert("Image too large (max 3 MB)."); set(await cwFileB64(f)); }}),
+    val ? h("img",{src:val,style:{maxHeight:70,marginLeft:8,verticalAlign:"middle",border:"1px solid #ddd"}}) : null,
+    h("div",{style:{fontSize:11.5,color:"#8a6100"}},"Upload a screenshot that shows who sent the price — their name must be visible. If it came by email, the sender's email ID must show in the screenshot."));
+  const srcBox = (o, set)=> h("div",{style:{display:"flex",gap:8,flexWrap:"wrap",alignItems:"center"}},
+    h("span",null,"Date",h("span",{style:{color:"#c00"}},"*")," "), h("input",{type:"date",value:o.date,onChange:e=>set({ ...o, date:e.target.value }),style:{...inputStyle,width:"auto"}}),
+    h("select",{value:o.src,onChange:e=>set({ ...o, src:e.target.value }),style:{...inputStyle,width:"auto"}}, h("option",{value:"vendor"},"From a vendor"), h("option",{value:"market"},"General market change")),
+    o.src==="vendor" ? h("select",{value:o.vendor,onChange:e=>set({ ...o, vendor:e.target.value }),style:{...inputStyle,width:"auto",minWidth:200}}, h("option",{value:""},"Vendor *"), vendors.map(v=>h("option",{key:v,value:v},v))) : null,
+    h("span",null,"Who gave the rate",h("span",{style:{color:"#c00"}},"*")," "), h("select",{value:o.giver,onChange:e=>set({ ...o, giver:e.target.value }),style:{...inputStyle,width:"auto"}}, h("option",{value:""},"Pick…"), cwGivers().concat(["Super Admin"]).map(n=>h("option",{key:n,value:n},n))));
+  return h("div",{onClick:e=>{ if(e.target===e.currentTarget && !busy) onClose(saved); },style:{position:"fixed",inset:0,background:"rgba(0,0,0,.4)",zIndex:1300,display:"flex",alignItems:"flex-start",justifyContent:"center",padding:"30px 12px",overflowY:"auto"}},
+    h("div",{"data-testid":"cw-piece",style:{background:"#fff",borderRadius:10,width:1000,maxWidth:"100%",padding:16}},
+      h("div",{style:{display:"flex",justifyContent:"space-between",alignItems:"center"}}, h("b",{style:{fontSize:15}},"🧱 Piece rates — "+model), h("button",{onClick:()=>onClose(saved),disabled:busy,style:btnSmall},"Close")),
+      err ? h("div",{style:{color:colors.danger}},err) : !lines || !T ? h("div",{style:{color:colors.muted}},"Reading…") : h(React.Fragment,null,
+        h("div",{style:{fontSize:12.5,margin:"6px 0 10px"}},"Casting set of this model: ", h("b",null,cwMoney(W)+" kg"), " weighed in ", h("b",null,wg), " (", lines.map(l=>(l.component||l.sub_assembly||"line")+" "+cwMoney(l.cast_wt_kg)+" kg").join(", "), "). Fill only the grades you have a piece price for; blank rows stay priced from the weight. A row that already has a piece rate is read-only — change it in Purchase › Material rates."),
+        !(W>0) ? h("div",{style:{color:colors.danger,marginBottom:8}},"Enter the weight on the casting line(s) first.") : null,
+        h("div",{style:{maxHeight:340,overflow:"auto",border:"1px solid "+colors.border,borderRadius:8}}, h("table",{style:{borderCollapse:"collapse",width:"100%"}},
+          h("thead",null,h("tr",null,["Grade","Per-kg rate","Worked-out piece rate","Your piece rate","Difference","Different source"].map(t=>h("th",{key:t,style:{...td,textAlign:"left",background:"#f6f5f0",position:"sticky",top:0}},t)))),
+          h("tbody",null,T.grades.map(gname=>{ const ex = T.piece[gname]; const w = worked(gname); const p = pct(gname);
+            return h("tr",{key:gname},
+              h("td",{style:td},gname), h("td",{style:td},T.kg[gname]>0 ? cwMoney(T.kg[gname]) : "—"), h("td",{style:td},w ? cwMoney(w) : "—"),
+              h("td",{style:td}, ex ? h("span",{title:"Already has a piece rate"},"🔒 "+cwMoney(ex.rate)) : h("input",{type:"number","data-testid":"cw-in",value:inp[gname]||"",onChange:e=>setInp(s=>({ ...s, [gname]:e.target.value })),style:{...inputStyle,width:120}})),
+              h("td",{style:{...td,color:p==null?colors.muted:Math.abs(p)>5?"#a3312a":"#0f7a5c",fontWeight:p!=null&&Math.abs(p)>5?700:400}}, p==null ? "" : (p>0?"+":"")+p.toFixed(1)+"% "+(Math.abs(p)>5?"⚠ over 5%":"✓")),
+              h("td",{style:td}, ex || !(cwN(inp[gname])>0) ? null : h("input",{type:"checkbox",checked:!!diff[gname],onChange:e=>setDiff(s=>{ const n = { ...s }; if(e.target.checked) n[gname] = { ...d, proof:"" }; else delete n[gname]; return n; })})));
+          })))),
+        h("div",{style:{marginTop:12,border:"1px solid "+colors.border,borderRadius:8,padding:10}},
+          h("b",{style:{fontSize:13}},"Rate details — one for the whole table"), srcBox(d, setD), h("div",{style:{marginTop:6}},h("span",null,"Proof",h("span",{style:{color:"#c00"}},"*")),proofBox(d.proof, v=>setD(x=>({ ...x, proof:v })))),
+          Object.keys(diff).map(k=>h("div",{key:k,style:{marginTop:10,borderTop:"1px dashed #ddd",paddingTop:8}}, h("b",{style:{fontSize:12.5}},"Different source — "+k), srcBox(diff[k], v=>setDiff(s=>({ ...s, [k]:v }))), proofBox(diff[k].proof, v=>setDiff(s=>({ ...s, [k]:{ ...s[k], proof:v } })))))),
+        h("div",{style:{marginTop:12,display:"flex",gap:10,alignItems:"center"}},
+          h("button",{"data-testid":"cw-save",onClick:save,disabled:busy||saved||!entered.length,style:{...btnPrimary,opacity:(busy||saved||!entered.length)?.6:1}}, busy ? "Saving…" : saved ? "✓ Saved" : "Save "+entered.length+" piece rate(s)"),
+          h("span",{style:{fontSize:12,color:colors.muted}},"Saved as Nos rates for "+T.spec+" + grade — the same rates Purchase › Material rates shows.")))));
+}
+// ---------- Casting weights chart (Purchase and BOM) ----------
+function CastWeightsScreen({ user }){
+  const [rows,setRows] = useState(null); const [err,setErr] = useState(""); const [q,setQ] = useState(""); const [src,setSrc] = useState(""); const [tick,setTick] = useState(0);
+  const [ed,setEd] = useState(null); const [hist,setHist] = useState(null); const [pr,setPr] = useState(null); const [fill,setFill] = useState(null);
+  const canEd = cwCanEdit(user);
+  useEffect(()=>{ (async()=>{ setRows(null); try{
+      const b = await fetchPagedStrict(()=>sb.from("bom").select("*").ilike("material_shape","%cast%"));
+      const L = b.filter(x=>castIsShape(x.material_shape)); if(L.length && !("cast_wt_kg" in L[0])) throw new Error("Run "+CW_SQL+" first.");
+      setRows(L); }catch(e){ setErr(String(e.message||e)); setRows([]); } })(); },[tick]);
+  const R = (rows||[]).filter(r=>(!q || (r.model+" "+(r.component||"")+" "+(r.sub_assembly||"")).toLowerCase().includes(q.toLowerCase())) && (!src || (src==="none" ? !(cwN(r.cast_wt_kg)>0) : (r.cast_wt_src||"")===src)));
+  const td = { padding:"5px 8px", borderBottom:"1px solid #efede5", fontSize:12.5, verticalAlign:"top" };
+  const badge = (s)=>{ const m = { "Actual — GRN":["#e3f1ea","#0f7a5c"], "Entered":["#eef0f6","#3b4a7a"], "Calculated":["#fdecea","#a3312a"] }[s] || ["#f1f0ea","#555"]; return s ? h("span",{style:{fontSize:11,fontWeight:700,borderRadius:9,padding:"1px 8px",background:m[0],color:m[1]}}, s==="Calculated" ? "Calculated weight — not actual" : s) : h("span",{style:{color:"#a3312a",fontSize:11.5}},"no weight"); };
+  const cols = [{label:"Model",get:r=>r.model},{label:"Part",get:r=>[r.sub_assembly,r.component].filter(Boolean).join(" / ")},{label:"Weight kg",get:r=>r.cast_wt_kg},{label:"Weighed in grade",get:r=>r.cast_wt_grade},{label:"Source",get:r=>r.cast_wt_src},{label:"By",get:r=>r.cast_wt_by},{label:"When",get:r=>r.cast_wt_at?fmtDMYTime(r.cast_wt_at):""}];
+  return h("div",{"data-testid":"cast-weights",style:{padding:"14px 20px",maxWidth:1250}},
+    h("div",{style:{display:"flex",alignItems:"baseline",gap:10,flexWrap:"wrap"}}, h("div",{style:{fontSize:18,fontWeight:700}},"🧱 Casting weights"),
+      user && user.role==="super_admin" ? h("button",{"data-testid":"cw-fill-btn",onClick:()=>setFill(true),style:{...btnSecondary,marginLeft:"auto",border:"1px solid #8a6100",color:"#8a6100"}},"🔧 Fill missing weights (one time)") : null),
+    h("div",{style:{fontSize:12.5,color:colors.muted,margin:"4px 0 10px"}},"The weight of each casting on the master BOMs (per piece, in kg, with the grade it was weighed in). Castings are always held as 1 Nos; the app prices any grade from this weight. Changed only by the Purchase Manager, the Technical Head and Super Admins — every change kept in History."),
+    h("div",{style:{display:"flex",gap:8,marginBottom:8,flexWrap:"wrap"}},
+      h("input",{value:q,onChange:e=>setQ(e.target.value),placeholder:"Search model / part…",style:{...inputStyle,width:260}}),
+      h("select",{value:src,onChange:e=>setSrc(e.target.value),style:inputStyle}, h("option",{value:""},"All sources"), h("option",{value:"none"},"No weight yet"), ["Actual — GRN","Entered","Calculated"].map(s=>h("option",{key:s,value:s},s))),
+      h(ExportButtons,{title:"Casting weights",columns:cols,rows:R,filenameBase:"Casting_weights"})),
+    err ? h("div",{style:{color:colors.danger,marginBottom:8}},err) : null,
+    !rows ? h("div",{style:{color:colors.muted}},"Reading…") :
+    h("div",{style:{overflowX:"auto",background:"#fff",border:"1px solid "+colors.border,borderRadius:8}}, h("table",{style:{borderCollapse:"collapse",width:"100%"}},
+      h("thead",null,h("tr",null,["Model","Part","Weight / piece","Weighed in","Source","By · when",""].map(t=>h("th",{key:t,style:{...td,background:"#f6f5ef",textAlign:"left"}},t)))),
+      h("tbody",null,R.slice(0,600).map(r=>h("tr",{key:r.id,"data-testid":"cw-row"},
+        h("td",{style:td},r.model), h("td",{style:td},[r.sub_assembly,r.component].filter(Boolean).join(" / ")),
+        h("td",{style:td}, cwN(r.cast_wt_kg)>0 ? cwMoney(r.cast_wt_kg)+" kg" : "—"), h("td",{style:td}, r.cast_wt_grade||""), h("td",{style:td},badge(r.cast_wt_src)),
+        h("td",{style:{...td,fontSize:11.5,color:colors.muted}}, [r.cast_wt_by, r.cast_wt_at?fmtDMYTime(r.cast_wt_at):""].filter(Boolean).join(" · ")),
+        h("td",{style:{...td,whiteSpace:"nowrap"}},
+          canEd ? h("button",{onClick:()=>setEd({ r, kg:r.cast_wt_kg||"", grade:r.cast_wt_grade||CW_DEF_GRADE, why:"" }),style:btnSmall},"Edit") : null, " ",
+          h("button",{onClick:async()=>{ const { data } = await sb.from("cast_wt_hist").select("*").eq("bom_id", r.id).order("at",{ascending:false}); setHist({ r, rows:data||[] }); },style:btnSmall},"History"), " ",
+          h("button",{onClick:()=>setPr(r.model),style:btnSmall},"Piece rates")))))),
+      R.length>600 ? h("div",{style:{fontSize:11.5,color:colors.muted,padding:6}},"First 600 shown — search to narrow, or Export for all "+R.length+".") : null),
+    ed ? h("div",{onClick:e=>{ if(e.target===e.currentTarget) setEd(null); },style:{position:"fixed",inset:0,background:"rgba(0,0,0,.4)",zIndex:1300,display:"flex",alignItems:"center",justifyContent:"center"}},
+      h("div",{style:{background:"#fff",borderRadius:10,padding:16,width:460}},
+        h("b",null,"Weight — "+ed.r.model+" · "+[ed.r.sub_assembly,ed.r.component].filter(Boolean).join(" / ")),
+        h("div",{style:{marginTop:8}},"Weight per piece (kg)",h("span",{style:{color:"#c00"}},"*")," ",h("input",{type:"number",value:ed.kg,onChange:e=>setEd({ ...ed, kg:e.target.value }),style:{...inputStyle,width:120}})),
+        h("div",{style:{marginTop:6}},"Weighed in grade",h("span",{style:{color:"#c00"}},"*")," ",h("input",{value:ed.grade,onChange:e=>setEd({ ...ed, grade:e.target.value }),style:{...inputStyle,width:220}})),
+        h("div",{style:{marginTop:6}},"Why",h("span",{style:{color:"#c00"}},"*")," ",h("input",{value:ed.why,onChange:e=>setEd({ ...ed, why:e.target.value }),placeholder:"e.g. actual weight from foundry",style:{...inputStyle,width:300}})),
+        h("div",{style:{marginTop:10,display:"flex",gap:8}},
+          h("button",{onClick:async()=>{ if(!(cwN(ed.kg)>0)) return alert("Weight is mandatory."); if(!ed.grade.trim()) return alert("The grade it was weighed in is mandatory."); if(!ed.why.trim()) return alert("Say why.");
+            const me = user.employee_name || user.username; const now = new Date().toISOString();
+            const u = await sb.from("bom").update({ cast_wt_kg:cwN(ed.kg), cast_wt_grade:ed.grade.trim(), cast_wt_src:"Entered", cast_wt_by:me, cast_wt_at:now }).eq("id", ed.r.id);
+            if(u.error) return alert("Not saved: "+u.error.message);
+            await sb.from("cast_wt_hist").insert({ bom_id:ed.r.id, model:ed.r.model, old_kg:ed.r.cast_wt_kg, new_kg:cwN(ed.kg), grade:ed.grade.trim(), src:"Entered", by_name:me, at:now, note:ed.why.trim() });
+            setEd(null); setTick(t=>t+1); appToast("✓ Weight saved"); },style:btnPrimary},"Save"), h("button",{onClick:()=>setEd(null),style:btnSmall},"Cancel")))) : null,
+    hist ? h("div",{onClick:e=>{ if(e.target===e.currentTarget) setHist(null); },style:{position:"fixed",inset:0,background:"rgba(0,0,0,.4)",zIndex:1300,display:"flex",alignItems:"center",justifyContent:"center"}},
+      h("div",{style:{background:"#fff",borderRadius:10,padding:16,width:720,maxHeight:"80vh",overflow:"auto"}},
+        h("div",{style:{display:"flex",justifyContent:"space-between"}},h("b",null,"History — "+hist.r.model+" · "+(hist.r.component||"")),h("button",{onClick:()=>setHist(null),style:btnSmall},"Close")),
+        hist.rows.length ? h("table",{style:{borderCollapse:"collapse",width:"100%",marginTop:8}}, h("tbody",null, hist.rows.map(x=>h("tr",{key:x.id},
+          h("td",{style:td},fmtDMYTime(x.at)), h("td",{style:td},(x.old_kg!=null?cwMoney(x.old_kg)+" → ":"")+cwMoney(x.new_kg)+" kg"), h("td",{style:td},x.grade||""), h("td",{style:td},x.src||""), h("td",{style:td},x.by_name||""), h("td",{style:td},x.note||""))))) : h("div",{style:{color:colors.muted,marginTop:8}},"No changes yet."))) : null,
+    pr ? h(CastPieceRateModal,{ model:pr, user, onClose:()=>setPr(null) }) : null,
+    fill ? h(CastWeightFill,{ user, onClose:()=>{ setFill(null); setTick(t=>t+1); } }) : null);
+}
+// ---------- one-time fill: weights for master BOM casting lines that have none ----------
+// Kg lines: the quantity is the weight → the line becomes 1 Nos. Nos lines: weight = the model's piece price ÷ the SAME grade's per-kg rate
+// (WCB only if that is the grade or it has no per-kg rate) → "Calculated weight — not actual".
+function CastWeightFill({ user, onClose }){
+  const [busy,setBusy] = useState(false); const [prog,setProg0] = useState(""); const [res,setRes] = useState(null); const [err,setErr] = useState("");
+  const run = async()=>{ if(!confirm("Fill the missing casting weights now?\n\nKg lines: the quantity becomes the weight and the line becomes 1 Nos. Nos lines: the weight is worked out from the piece price and the same grade's per-kg rate (marked Calculated). Every change is logged.")) return;
+    setBusy(true); setErr(""); const L = []; const me = user.employee_name || user.username; const now = new Date().toISOString();
+    const setProg = (m)=>{ window.__hwQuiet = Date.now(); setProg0(m); };
+    try{
+      setProg("Reading…");
+      const b = (await fetchPagedStrict(()=>sb.from("bom").select("*").ilike("material_shape","%cast%"))).filter(x=>castIsShape(x.material_shape) && !(cwN(x.cast_wt_kg)>0));
+      const byModel = new Map(); b.forEach(x=>{ if(!byModel.has(x.model)) byModel.set(x.model, []); byModel.get(x.model).push(x); });
+      let i = 0;
+      for(const [model, lines] of byModel){ i++; if(i%20===0) setProg(i+" of "+byModel.size+" models…");
+        let T = null;
+        for(const l of lines){
+          let kg = 0, grade = CW_DEF_GRADE, srcT = "Entered", note = "";
+          if(castIsKg(l.uom) && cwN(l.qty_required)>0){ kg = cwN(l.qty_required); note = "was "+l.qty_required+" "+l.uom+" — now 1 Nos"; }
+          else { if(!T) T = await cwGradeTable(model);
+            const pg = Object.keys(T.piece); const g0 = pg.includes(CW_DEF_GRADE) ? CW_DEF_GRADE : pg[0];
+            if(g0){ const kr = T.kg[g0]>0 ? T.kg[g0] : T.kg[CW_DEF_GRADE]; const piece = T.piece[g0].rate;
+              if(kr>0 && piece>0){ const share = lines.length>1 ? 1/lines.length : 1; kg = piece/kr*share; grade = T.kg[g0]>0 ? g0 : CW_DEF_GRADE; srcT = "Calculated";
+                note = "piece "+piece+" ("+g0+") ÷ "+kr+"/kg"+(share<1?" ÷ "+lines.length+" parts":""); } } }
+          if(!(kg>0)){ L.push({ model, part:l.component||l.sub_assembly||"", kg:"", note:"left — no Kg quantity, and no piece price with a per-kg rate to work it out" }); continue; }
+          const patch = { cast_wt_kg:Math.round(kg*1000)/1000, cast_wt_grade:grade, cast_wt_src:srcT, cast_wt_by:me, cast_wt_at:now };
+          if(castIsKg(l.uom)){ patch.uom = "Nos"; patch.qty_required = 1; }
+          const u = await sb.from("bom").update(patch).eq("id", l.id); if(u.error) throw new Error(model+": "+u.error.message);
+          await sb.from("cast_wt_hist").insert({ bom_id:l.id, model, old_kg:null, new_kg:patch.cast_wt_kg, grade, src:srcT, by_name:me, at:now, note:"one-time fill: "+note });
+          L.push({ model, part:l.component||l.sub_assembly||"", kg:patch.cast_wt_kg, grade, src:srcT, note }); } }
+      await logAudit("UPDATE","cast_weight_fill","done","Casting weights filled — "+L.filter(x=>x.kg!=="").length+" line(s), "+L.filter(x=>x.kg==="").length+" left", me, null, { entries:L.slice(0,2000) });
+      setRes(L); appToast("✓ Weights filled");
+    }catch(e){ setErr(String(e.message||e)); }
+    setBusy(false); setProg0(""); };
+  const cols = [{label:"Model",get:x=>x.model},{label:"Part",get:x=>x.part},{label:"Weight kg",get:x=>x.kg},{label:"Grade",get:x=>x.grade||""},{label:"Source",get:x=>x.src||""},{label:"Note",get:x=>x.note}];
+  return h("div",{onClick:e=>{ if(e.target===e.currentTarget && !busy) onClose(); },style:{position:"fixed",inset:0,background:"rgba(0,0,0,.4)",zIndex:1300,display:"flex",alignItems:"flex-start",justifyContent:"center",padding:"40px 12px"}},
+    h("div",{style:{background:"#fff",borderRadius:10,padding:16,width:760,maxWidth:"100%"}},
+      h("div",{style:{display:"flex",justifyContent:"space-between"}},h("b",{style:{fontSize:15}},"🔧 Fill missing casting weights"),h("button",{onClick:onClose,disabled:busy,style:btnSmall},"Close")),
+      h("div",{style:{fontSize:12.5,lineHeight:1.55,margin:"8px 0"}},
+        h("div",null,"1. Lines in Kg: the quantity is the weight; the line becomes 1 Nos (weighed in ASTM A216 WCB unless changed later)."),
+        h("div",null,"2. Lines in Nos: weight = the model's piece price ÷ the same grade's per-kg rate (WCB only if that is the grade or it has no per-kg rate); split evenly between the model's casting parts. Marked “Calculated weight — not actual” — the first GRN asks for the actual weight."),
+        h("div",null,"3. Lines with neither are listed — enter their weight in the chart.")),
+      h("button",{onClick:run,disabled:busy||!!res,style:{...btnPrimary,opacity:(busy||res)?.6:1}}, busy ? "Running…" : res ? "✓ Done" : "Fill the missing weights"), prog ? h("span",{style:{marginLeft:10,fontSize:12.5,color:colors.muted}},prog) : null,
+      err ? h("div",{style:{color:colors.danger,marginTop:8}},"Stopped: "+err+" — what was done is kept; run again to carry on.") : null,
+      res ? h("div",{style:{marginTop:10}}, h("div",{style:{fontSize:12.5,marginBottom:6}}, res.filter(x=>x.kg!=="").length+" filled · "+res.filter(x=>x.kg==="").length+" left for you"),
+        h(ExportButtons,{title:"Casting weights filled",columns:cols,rows:res,filenameBase:"Casting_weights_filled"})) : null));
+}
+
 // 2026-12-06T05:00:00Z: GRADE MERGE — one-time Super Admin tool (Setup › Material specs), Flometriq only. Replaces the Casting tool (never run).
 // Grade names → full designations by shape (the map he ticked on 6 Dec 2026), deletions, shape moves, Coating → Paint, missing grades added.
 // Where two names meet on the same shape + spec, the HIGHER rate is kept (report). Sent quotes, OAs, the quote copies and backup tables are not touched.
@@ -73998,7 +74212,8 @@ function gmTarget(shape, grade){
 }
 // forged grades kept on plate (A182 F304 etc.): our own and vendor PDFs print " - Plate"; customer documents print the grade as it is
 function gmPrintGrade(shape, grade){ const g = String(grade==null?"":grade); return (/^\s*plate( cutting)?\s*$/i.test(String(shape||"")) && /\bA\s?182\b/i.test(g)) ? g+" - Plate" : g; }
-async function gmToolRun(me, P){
+async function gmToolRun(me, P0){
+  const P = (m)=>{ window.__hwQuiet = Date.now(); P0(m); };   // 2026-12-06T08:00:00Z: a one-time tool is not a runaway loop
   const L = [], R = []; const add = (step, ref, from, to, note)=> L.push({ step, ref:String(ref==null?"":ref), from:from==null?"":String(from), to:to==null?"":String(to), note:note||"" });
   const now = new Date().toISOString(); const N = gmN; const dupE = (e)=> /duplicate|unique|already exists/i.test(String((e && e.message)||""));
   const must = (r, what)=>{ if(r && r.error) throw new Error(what+": "+r.error.message); return r; };
@@ -74026,8 +74241,18 @@ async function gmToolRun(me, P){
   const isDel = (s, g)=> GM_DATA.del.some(([a,b])=>N(a)===N(s) && N(b)===N(g));
   // 1. grade master
   P("1/6 · Grade master…");
+  // 2026-12-06T07:00:00Z: rates of a deleted grade go first; where old lines (POs, procurement items …) still carry the name,
+  // the database keeps the grade row — it is retired instead (off every pick list, old lines keep their name, no orphans)
   for(const [s,g] of GM_DATA.del){ const ex = gIdx.get(N(s)+"|"+N(g)); if(!ex) continue;
-    must(await sb.from("grade_tbl").delete().eq("material_grade", ex.material_grade).eq("material_shape", ex.material_shape), "Grade "+g); gIdx.delete(N(s)+"|"+N(g)); add("Grade master", g, s, "deleted", "not required (your call)"); }
+    const { data:dr } = await sb.from("material_rates").select("*").eq("material_shape", ex.material_shape).eq("material_grade", ex.material_grade);
+    for(const r of (dr||[])){ await sb.from("material_rate_vendor_tbl").delete().eq("rate_id", r.id); must(await sb.from("material_rates").delete().eq("id", r.id), "Rate "+r.id);
+      R.push({ spec:r.material_spec, shape:r.material_shape, kept:"— (deleted)", kept_rate:"", uom:r.uom||"", merged:r.material_grade+" @ "+r.rate, note:"grade deleted (your call)" }); add("Rate", r.material_spec+" · "+r.material_grade, r.rate+" "+(r.uom||""), "deleted", "grade deleted"); }
+    const d = await sb.from("grade_tbl").delete().eq("material_grade", ex.material_grade).eq("material_shape", ex.material_shape);
+    if(d.error){
+      if(!/still used|can.?t delete|foreign key|violates/i.test(String(d.error.message||""))) throw new Error("Grade "+g+": "+d.error.message);
+      must(await sb.from("grade_tbl").update({ retired:true }).eq("material_grade", ex.material_grade).eq("material_shape", ex.material_shape), "Grade "+g); ex.retired = true;
+      add("Grade master", g, s, "retired", "not required (your call) — old lines still carry the name, so it is retired instead of deleted"); }
+    else { gIdx.delete(N(s)+"|"+N(g)); add("Grade master", g, s, "deleted", "not required (your call)"); } }
   for(const sh of Array.from(new Set(Object.values(GM_DATA.shapeRename).concat(GM_DATA.moves.map(m=>m[2]))))) await ensureShape(sh);
   for(const [s,g] of GM_DATA.add) await ensureGrade(s, g, null);
   for(const g of grades.filter(g=>!g.retired && !isDel(g.material_shape, g.material_grade))){
