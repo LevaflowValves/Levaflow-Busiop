@@ -77,7 +77,7 @@ td:hover > .hoverPeekPop { display:block; }
 // sessionStorage guard prevents a reload loop if version.txt is ever
 // missing, unreachable, or the network is offline.
 (function(){
-  var APP_BUILD_VERSION = "2026-12-08T05:30:00Z";
+  var APP_BUILD_VERSION = "2026-12-08T08:00:00Z";
   // Published so the app can read it — issue reports record the build they
   // were raised on, which answers a good share of them outright. ONE source:
   // declaring a second copy in the app script would drift on the first build
@@ -4202,6 +4202,7 @@ function MenuTabs({ user, active, onChange, onRefresh, compact }) {
     addSub("Accounts", "Billing", { key:"chase_pay", label:"📨 Chase letters — payment" });
     addSub("QC", "Quality", { key:"chase_qc", label:"📨 RFI reminders" });
     addSub("QC", "Quality", { key:"mtc_awaited", label:"🧪 MTC awaited" });   // 2026-11-27T05:00:00Z
+    if(["production_manager","accounts","finance_director","md"].some(k=>holds(k))){ addSub("Production", "Plan", { key:"prod_plan", label:"📅 Production plan & WIP" }); addSub("Accounts", "Period", { key:"prod_plan", label:"📅 Production plan & WIP" }); }   // 2026-12-08T08:00:00Z
     if(korHeadPosts().some(k=>holds(k))){ addSub("Order Status", "Review", { key:"key_orders", label:"★ Key orders review" }); addSub("Tasks", "Tasks", { key:"key_orders", label:"★ Key orders review" }); }   // 2026-12-08T05:00:00Z: Super Admins + department heads
     // 2026-12-07T10:00:00Z: the QC working screens follow the QC posts (QC Manager, QC Engineer, Welding Inspector), whatever the login type
     if(holds("qc") || holds("qc_engineer") || holds("welding_inspector")){
@@ -17206,6 +17207,9 @@ function ContractStatusBanner({ contractInfo, quoteHeaderRow, user, onChanged, o
           style:{display:"block",width:"100%",padding:"5px 7px",fontSize:12,border:"1px solid "+colors.border,borderRadius:4}},
           h("option",{value:""},"\u2014 choose \u2014"),
           delTriggers.map(t=>h("option",{key:t.trigger_key,value:t.trigger_key},t.label))))),
+    h("div",{style:{fontSize:11.5,lineHeight:1.5,background:"#e3f3ea",color:"#0b5a40",border:"1px solid #b9dcc8",borderRadius:6,padding:"6px 9px",marginBottom:10}},
+      h("b",null,"Committed delivery — set by the app. "),"The clock starts on the later of: Code 2 of the GAD and the ITP (only those this order needs) and the first advance received (only the first advance milestone). Neither needed = from the date of order. The app fills \u201cCounted from\u201d and the dates every hour, so a change here is put back. Enter the days and the order date. ",
+      (()=>{ const po = delByPo({ delivery_days: delDays===""?null:Number(delDays), trigger_order_at: delOrderAt }, contractInfo); return h("span",null,"Delivery by PO: ",h("b",null, po.d ? fmtDMY(po.d) : "—")," (",po.clause,")."); })()),
     delTrig==="wo_release" ? h("div",{style:{fontSize:11.5,color:colors.muted,marginBottom:8}},"The clock starts when the work order is released into production (Code 2 / Code 1)"+(delView && delView.base_start ? " — released "+fmtDMY(String(delView.base_start).slice(0,10)) : " — not released yet, so the date is anticipated")+".") : null,
     contractInfo && contractInfo.contract_number ? h("div",{style:{border:"1px solid "+colors.border,borderRadius:6,padding:"8px 10px",marginBottom:10}}, h("div",{style:{fontSize:11.5,fontWeight:700,marginBottom:4}},"Delivery clock hold"), h(DelHoldBar,{ cn:contractInfo.contract_number, delView, user, onChanged:()=>loadDelivery() })) : null,
     // Only the dates this option actually depends on are shown, so nobody
@@ -29022,6 +29026,85 @@ async function loadDocStatuses(){
   if(error){ console.error("Document Status master could not be read", error); return []; }
   return docStatusRowsNorm(data).slice().sort((a,b)=>String(docStatusName(a)).localeCompare(String(docStatusName(b))));
 }
+// 2026-12-08T07:00:00Z: COMMITTED DELIVERY CLOCK (rule of 8 Dec 2026). The clock starts on the LATER of
+//  (a) Code 2 (or Code 1 / All Cleared) of the G.A Drawing and the ITP — only those the order needs ("No" to GAD / ITP, or none listed = ignored)
+//  (b) receipt of the FIRST advance milestone (only the first counts; no advance = ignored). Neither needed = from the date of order.
+// The app sets delivery_trigger and the trigger dates itself (sweep "delclk", every hour, and right after a receipt is booked).
+// The PO clause stays "N days from the date of order" — shown as "Delivery by PO". Holds, manual resets and firm dates still win.
+const DCLK_GAD = /^(g\.?\s*a\.?\b|gad\b|general\s+arrangement)/i, DCLK_ITP = /^(itp|qap)\b|itp\s*\/\s*qap|inspection\s*(and|&)\s*test\s*plan/i;
+const DCLK_OK = /^(code ?1|code2-awarded|all cleared)/i;
+const dclkKind = (cat)=> DCLK_GAD.test(String(cat||"").trim()) ? "gad" : DCLK_ITP.test(String(cat||"").trim()) ? "itp" : "";
+const dclkOpen = (s)=> !/cancel|clos|despatched|complete|lost|short/i.test(String((s && s.status)||""));
+const dclkD = (x)=> x ? String(x).slice(0,10) : null;
+const dclkMax = (a,b)=> !a ? b : !b ? a : (a>b?a:b);
+// works out the clock for the given contracts (null = every open contract); returns Map cn -> { rule, gad, itp, adv, needC2, needAdv, c2, advAt, orderAt }
+async function delClockCalc(cns){
+  let sos = cns ? await woIn("sale_order_tbl","contract_number,status,delivery_days,delivery_trigger,trigger_order_at,trigger_code2_at,trigger_advance_at,basis_date,has_advance","contract_number",cns,150)
+                : await fetchPaged(()=>sb.from("sale_order_tbl").select("contract_number,status,delivery_days,delivery_trigger,trigger_order_at,trigger_code2_at,trigger_advance_at,basis_date,has_advance"));
+  sos = (sos||[]).filter(dclkOpen); const list = sos.map(s=>String(s.contract_number)); const out = new Map(); if(!list.length) return { sos, out };
+  const docs = (await woIn("universal_documents_tbl","id,entity_id,category,is_archived,info_only","entity_id",list,150,q=>q.eq("entity_type","contract"))).filter(d=>!d.is_archived && !d.info_only && dclkKind(d.category));
+  const hist = docs.length ? await woIn("universal_document_history_tbl","document_id,direction,status,changed_at","document_id",docs.map(d=>d.id),150,q=>q.eq("direction","In")) : [];
+  const okAt = new Map(); hist.forEach(x=>{ if(!DCLK_OK.test(String(x.status||""))) return; const k = String(x.document_id), d = dclkD(x.changed_at); if(!okAt.has(k) || d<okAt.get(k)) okAt.set(k, d); });
+  const reqs = (await woIn("document_requests_tbl","entity_id,category,fulfilled_document_id,info_only","entity_id",list,150,q=>q.eq("entity_type","contract"))).filter(r=>!r.fulfilled_document_id && !r.info_only && dclkKind(r.category));
+  const stg = await woIn("order_stage_tbl","contract_number,esc","contract_number",list,100).catch(()=>[]);
+  const ansBy = new Map((stg||[]).map(s=>[String(s.contract_number), (s.esc && s.esc.docNeed) || {}]));
+  const ms = (await woIn("pay_milestone_tbl","id,contract_number,sl,kind,received_on,folded_into","contract_number",list,150).catch(()=>[]));
+  const rc = ms.length ? await woIn("pay_receipt_tbl","milestone_id,received_on","milestone_id",ms.filter(m=>m.kind==="advance").map(m=>m.id),150).catch(()=>[]) : [];
+  const leg = await woIn("advance_register_tbl","contract_number,advance_received_date","contract_number",list,150).catch(()=>[]);
+  for(const s of sos){ const cn = String(s.contract_number); const ans = ansBy.get(cn) || {};
+    const one = (k)=>{ const ds = docs.filter(d=>String(d.entity_id)===cn && dclkKind(d.category)===k); const rq = reqs.some(r=>String(r.entity_id)===cn && dclkKind(r.category)===k);
+      const a = String((ans[k] && ans[k].ans)||"").toLowerCase(); const need = a!=="no" && (ds.length>0 || rq || a==="yes");
+      if(!need) return { need:false, at:null, why:a==="no"?"answered No":"none for this order" };
+      if(rq) return { need:true, at:null, why:"still to be made / submitted" };
+      if(!ds.length) return { need:true, at:null, why:"not in Document Control yet" };
+      const dates = ds.map(d=>okAt.get(String(d.id))||null); if(dates.some(x=>!x)) return { need:true, at:null, why:"Code 2 awaited" };
+      return { need:true, at:dates.reduce(dclkMax,null), why:"Code 2" }; };
+    const gad = one("gad"), itp = one("itp"); const needC2 = gad.need || itp.need;
+    const c2 = needC2 ? ((gad.need && !gad.at) || (itp.need && !itp.at) ? null : dclkMax(gad.at, itp.at)) : null;
+    const mine = ms.filter(m=>String(m.contract_number)===cn); const adv1 = mine.filter(m=>m.kind==="advance" && m.folded_into==null).sort((a,b)=>(Number(a.sl)||0)-(Number(b.sl)||0))[0];
+    let needAdv, advAt = null;
+    if(adv1){ needAdv = true; const rs = rc.filter(r=>String(r.milestone_id)===String(adv1.id)).map(r=>dclkD(r.received_on)).filter(Boolean).sort(); advAt = [rs[0], dclkD(adv1.received_on)].filter(Boolean).sort()[0] || null; }
+    else if(!mine.length && s.has_advance){ needAdv = true; advAt = leg.filter(l=>String(l.contract_number)===cn).map(l=>dclkD(l.advance_received_date)).filter(Boolean).sort()[0] || null; }
+    else needAdv = false;
+    const rule = needC2 && needAdv ? "later_of_both" : needC2 ? "code2_full_hold" : needAdv ? "receipt_of_advance" : "receipt_of_order";
+    out.set(cn, { rule, gad, itp, needC2, needAdv, c2, advAt, orderAt: dclkD(s.trigger_order_at) || dclkD(s.basis_date) }); }
+  return { sos, out };
+}
+// writes the clock rule and dates where they differ; a date the app cannot find keeps what was typed on the OA
+async function delClockSync(cns, by){
+  const { sos, out } = await delClockCalc(cns); let n = 0;
+  for(const s of sos){ const cn = String(s.contract_number), c = out.get(cn); if(!c) continue;
+    const patch = { delivery_trigger: c.rule, trigger_order_at: dclkD(s.trigger_order_at) || c.orderAt || null,
+      trigger_code2_at: c.needC2 ? (c.c2 || dclkD(s.trigger_code2_at)) : null, trigger_advance_at: c.needAdv ? (c.advAt || dclkD(s.trigger_advance_at)) : null };
+    const same = String(s.delivery_trigger||"")===patch.delivery_trigger && dclkD(s.trigger_order_at)===patch.trigger_order_at && dclkD(s.trigger_code2_at)===patch.trigger_code2_at && dclkD(s.trigger_advance_at)===patch.trigger_advance_at;
+    if(same) continue;
+    const { error } = await sb.from("sale_order_tbl").update(patch).eq("contract_number", s.contract_number); if(error) continue; n++;
+    try{ await logAudit("UPDATE","sale_order_tbl",cn,"Committed delivery clock (auto): "+patch.delivery_trigger+(patch.trigger_code2_at?" · Code 2 "+patch.trigger_code2_at:"")+(patch.trigger_advance_at?" · 1st advance "+patch.trigger_advance_at:"")+" (was "+(s.delivery_trigger||"not set")+")", by||"App", null, null); }catch(e){} }
+  return n;
+}
+function delClockSoon(cns, by){ setTimeout(()=>{ delClockSync(cns, by).catch(e=>console.warn("delClockSync", e)); }, 1500); }
+// the two badges: how the committed date was worked out, and the PO clause
+function delClockBadge(v, c){
+  if(!v) return "No delivery set on the OA";
+  if(v.delivery_days==null) return "Delivery days not set on the OA";
+  if(v.delivery_state==="ON HOLD") return "Clock on hold"+(v.hold_reason?" — "+v.hold_reason:"");
+  if(v.firm) return "Firm date set by "+(v.firm.by||"—")+(v.firm.why?" — "+v.firm.why:"");
+  if(v.delivery_date_override) return "Reset by hand"+(v.delivery_date_override_reason?" — "+v.delivery_date_override_reason:"");
+  const N = v.delivery_days+" days", f = (d)=> d ? fmtDMY(String(d).slice(0,10)) : "awaited";
+  const c2t = ()=>{ if(!c) return "GAD/ITP Code 2 ("+f(v.trigger_code2_at)+")"; const p = []; if(c.gad.need) p.push("GAD "+(c.gad.at?f(c.gad.at):c.gad.why)); if(c.itp.need) p.push("ITP "+(c.itp.at?f(c.itp.at):c.itp.why)); return "Code 2: "+p.join(", "); };
+  const st = v.clock_starts ? "Clock from "+f(v.clock_starts)+" + "+N : "Projected — clock not started yet, + "+N;
+  switch(v.delivery_trigger){
+    case "later_of_both": return st+" · later of "+c2t()+" and 1st advance ("+f(v.trigger_advance_at)+")";
+    case "code2_full_hold": return st+" · "+c2t()+" · no advance on this order";
+    case "receipt_of_advance": return st+" · 1st advance ("+f(v.trigger_advance_at)+") · no GAD/ITP needed";
+    case "receipt_of_order": return st+" · from the date of order ("+f(v.trigger_order_at)+") · no GAD/ITP, no advance";
+    default: return st+" · "+(v.trigger_label||v.delivery_trigger||"rule not set");
+  }
+}
+function delByPo(v, so){ const od = dclkD((v && v.trigger_order_at) || (so && so.basis_date)); const n = v && v.delivery_days;
+  if(n==null || !od) return { d:"", clause: n==null ? "Delivery days not set on the OA" : n+" days from the date of order (order date not set)" };
+  const t = new Date(od+"T00:00:00Z"); t.setUTCDate(t.getUTCDate()+Number(n)); return { d:t.toISOString().slice(0,10), clause: n+" days from the date of order ("+fmtDMY(od)+")" }; }
+
 // 2026-11-01T12:00:00Z: the delivery date with the clock holds (and the work order start) applied — v_contract_delivery_eff.
 // Every read of the delivery view goes through delQ(): it reads the _eff view when it is there and puts the held date and
 // state into delivery_date / delivery_state, so the Order Acceptance, the board, Document Control and the reports all agree.
@@ -39263,6 +39346,9 @@ function FaqScreen(){
 // Manually maintained — a new entry is added here each time a new Index.html
 // is shipped, alongside the corresponding User Manual update. Super Admin only.
 const VERSION_HISTORY = [
+  { date:"8 Dec 2026", summary:"Built on 2026-12-08T08:00:00Z, on top of 2026-12-08T07:00:00Z. NEEDS SQL (Flometriq): structure_production_plan_2026-12-08.sql, then data_production_plan_FLOMETRIQ_2026-12-08.sql (Levaflow: structure only). PRODUCTION PLAN & WIP (Production › Plan and Accounts › Period): replaces the Production_schedule Excel. Monthly schedule — every open order with its value (OA), stock at the start, production this month (only field entered — Production Head post or a Super Admin; the app suggests from the route cards / the plan; a changed figure needs a reason), shipped (books), stock at close, still to make. Close the month: balances carry to the next month and WIP + Finished Goods post to Accounts › Period Close at once (Components and Sub-assemblies stay with Accounts); Accounts can't change them; reopen by the Production Head, Finance Director or a Super Admin; a month locked in Accounts can be unlocked by the same posts from this screen. Unscheduled — orders waiting for GAD / ITP Code 2. Year view — production (Excel up to Oct 2026, then the close), sales from the books, opening WIP from the books, the WIP track and a chart, from Apr 2023." },
+  { date:"8 Dec 2026", summary:"Built on 2026-12-08T07:00:00Z, on top of 2026-12-08T06:00:00Z. Run committed_delivery_<company>_2026-12-08.sql once first (each company). COMMITTED DELIVERY CLOCK: the clock starts on the later of Code 2 (or Code 1 / All Cleared) of the GAD and the ITP — only those the order needs (answered No, or none listed = ignored) — and the first advance milestone received (only the first). Neither needed = from the date of order. The app sets what starts the clock and the dates itself: a new sweep every hour (Committed delivery clock) and straight after a receipt is booked; every change is in the audit log. A date the app cannot find keeps what was typed on the OA; holds, manual resets and firm dates still win. KEY ORDERS REVIEW: Committed date with a badge saying how it was worked out, and Delivery by PO (order date + days) with the clause badge; the 7 / 30 / 60-day windows use the committed date; Excel and PDF carry both. OA delivery panel: a note that the app sets the clock, with the delivery by PO." },
+  { date:"8 Dec 2026", summary:"Built on 2026-12-08T06:00:00Z, on top of 2026-12-08T05:30:00Z. No new SQL. ★ KEY ORDERS REVIEW: green theme, bolder text. New Stuck at column and, in Review, 💡 Where it is stuck with four cards — Documents, Production, RFIs, Accounts (first red one in that order is where it is stuck). Each card has Show all: Documents lists to submit / Code 2-3 with us / with the client / approved; Production shows every Sl No route card, % done, where it is now, each operation; RFIs lists every RFI with status and planned date; Accounts shows advance, stage and despatched lots awaiting payment. 🗂 badge on each row: number of reviews and actions still open (from the task cards). Earlier reviews show action open / done. 🎤 Speak types the decision (English or Tamil, Chrome/Edge)." },
   { date:"8 Dec 2026", summary:"Built on 2026-12-08T05:30:00Z, on top of 2026-12-08T05:00:00Z. No new SQL. FIX: ★ Key orders review went blank as soon as an order had a delivery date (the delivery cell was built wrongly). Nothing else changed." },
   { date:"8 Dec 2026", summary:"Built on 2026-12-08T05:00:00Z, on top of 2026-12-08T04:00:00Z. SQL: structure_key_orders_2026-12-08.sql (both companies); Flometriq also key_orders_picks_FLOMETRIQ_2026-12-08.sql. ★ KEY ORDERS REVIEW (Order Status › Review, and Tasks next to Order Processing Review): three lists — Delivery hit (delivery passed, or due within 7 / 30 / 60 days), 3.2 orders, Picked by Super Admin (tick several contracts, they stay until removed). Each row: delivery light and days late/left, stage and who holds it, last review. Review (Super Admins and department heads): decision, optional action with owner post and due date — the action becomes a task card for the post holder. Super Admins remove a review any time (Remove review); it stays in the history, marked removed. Excel and PDF (preview) of the list." },
   { date:"8 Dec 2026", summary:"Built on 2026-12-08T04:00:00Z, on top of 2026-12-07T10:00:00Z. SQL: structure_issue_screenshots_2026-12-08.sql (both companies). REPORT AN ISSUE: paste a screenshot straight in — take it (PrtScn or Win+Shift+S) and press Ctrl+V in the form, or Pick a picture; up to 3 per issue, shrunk before saving. The Drive link is now optional (for a video or a long file). ISSUES: a 📷 shows which issues have a screenshot; Detail shows them, click to enlarge. A screenshot is deleted the moment its issue is closed (Fixed etc.) — no picture history is kept." },
@@ -60425,14 +60511,36 @@ async function korCardMake(postKey, cn, client, title, due, note, by){
   try{ await notifyPeople([n], "★ Key orders review — "+cn+(client?" "+client:"")+": "+title+(due?" (due "+fmtDMY(due)+")":""), "order_status", { kind:"open", open:{ contract:String(cn) }, group:"kor:"+cn+":"+t.id }); }catch(x){}
   return { id:t.id, who:n, fallback };
 }
+const KOR_DOC_STAGES = ["so","doc","ph","wo"], KOR_PROD_STAGES = ["wo","bom","pbm","pbe","pba","pr","pur","ps","c1","c2"], KOR_QC_STAGES = ["c3"], KOR_ACC_STAGES = ["c4","c5","c6"];
+const korRfiOpen = (r)=> !/closed|done|approved|cancel|accepted|cleared/i.test(r.status||"");
+const korDays = (from, today)=> from ? Math.max(0, Math.round((Date.parse(today)-Date.parse(String(from).slice(0,10)))/86400000)) : null;
+// the four sections of one order, from data already loaded; production detail (route card) comes when the panel opens
+function korSecs(r, docs, rfis, desp, today){
+  const D = { pend:[], c2:[], client:[], ok:[] };
+  (docs||[]).filter(it=>it.list!=="confirm" && !it.skip).forEach(it=>{ const x = { name:it.name+(it.no?" ("+it.no+")":""), status:it.status||"", days:korDays(it.since, today), who:(it.openTask&&it.openTask.assignee)||it.owner||"" };
+    if(it.waitingClient || it.list==="client") D.client.push(x); else if(it.needsUs && it.list==="code2") D.c2.push(x); else if(it.needsUs) D.pend.push(x); else D.ok.push(x); });
+  const docOpen = D.pend.length + D.c2.length + D.client.length;
+  const docRed = docOpen>0 && KOR_DOC_STAGES.includes(r.sKey);
+  const doc = { s: docRed ? "r" : docOpen ? "a" : "g", D, open:docOpen, line: (D.pend.length?D.pend.length+" to submit · ":"")+(D.c2.length?D.c2.length+" Code 2/3 with us · ":"")+(D.client.length?D.client.length+" with client · ":"")+D.ok.length+" approved" };
+  const R = (rfis||[]).slice().sort((a,b)=>(a.sl||0)-(b.sl||0)).map(x=>({ sl:x.sl, act:x.activity||"", stage:x.stage||"", status:x.status||"", date:x.planned_date||null, open:korRfiOpen(x), late: korRfiOpen(x) && x.planned_date && String(x.planned_date).slice(0,10) < today }));
+  const rOpen = R.filter(x=>x.open), rLate = R.filter(x=>x.late);
+  const rfi = { s: (KOR_QC_STAGES.includes(r.sKey) || rLate.length) ? "r" : rOpen.length ? "a" : "g", R, line: R.length ? R.length+" RFIs · "+(R.length-rOpen.length)+" closed"+(rLate.length?" · "+rLate.length+" past the planned date":"") : "No RFIs on the route card yet" };
+  const Ld = (desp||[]); const overdue = Ld.filter(d=>d.due && d.due < today); const due = Ld.reduce((n,d)=>n+(Number(d.val)||0),0);
+  const acc = { s: (KOR_ACC_STAGES.includes(r.sKey) || overdue.length) ? "r" : (Ld.length ? "a" : "g"), L:Ld, line: (r.advRec>0 ? "Advance received "+obsMoney(r.advCcy||r.ccy, r.advRec)+" · " : "")+(Ld.length ? Ld.length+" lot(s) despatched, unpaid "+obsMoney(r.ccy, due)+(overdue.length?" · "+overdue.length+" overdue":"") : "Nothing despatched and unpaid") };
+  const prod = { s: KOR_PROD_STAGES.includes(r.sKey) ? "r" : ["so","doc","ph"].includes(r.sKey) ? "a" : "g", line: KOR_PROD_STAGES.includes(r.sKey) ? r.stage : ["so","doc","ph"].includes(r.sKey) ? "Not started — waiting on the stages before" : "Production done" };
+  const order = [["doc","Documents",doc],["prod","Production",prod],["rfi","RFIs",rfi],["acc","Accounts",acc]];
+  const hit = order.find(o=>o[2].s==="r");
+  const stuck = hit ? hit[1]+" — "+(hit[0]==="doc" ? (D.client.length ? D.client.length+" with the client"+(Math.max(...D.client.map(x=>x.days||0))?" (longest "+Math.max(...D.client.map(x=>x.days||0))+" days)":"") : D.c2.length ? D.c2.length+" Code 2/3 with us to resubmit" : D.pend.length+" to submit") : hit[0]==="rfi" ? (rLate.length ? rLate.length+" RFI(s) past the planned date" : "with QC for clearance") : hit[0]==="acc" ? (overdue.length ? "payment overdue" : "despatch clearance / payment") : r.stage) : "No hold-up found — now: "+(r.stage||"");
+  return { doc, prod, rfi, acc, stuck, stuckKey: hit ? hit[0] : "" };
+}
 async function korLoad(){
   try{ await delEffCheck(); }catch(e){}
   const [O, sos, mtcs, pk, rv, posts] = await Promise.all([
     omLoad(),
-    fetchPaged(()=>sb.from("sale_order_tbl").select("contract_number,customer_name,status")),
+    fetchPaged(()=>sb.from("sale_order_tbl").select("contract_number,customer_name,status,basis_date")),
     fetchPaged(()=>sb.from("contract_mtc_tbl").select("*")).catch(()=>[]),
     sb.from("key_order_pick_tbl").select("*"),
-    sb.from("key_order_review_tbl").select("*").order("reviewed_at",{ascending:false}).limit(1000),
+    sb.from("key_order_review_tbl").select("*").order("reviewed_at",{ascending:false}).limit(2000),
     sb.from("post_tbl").select("post_key,label,sort_order").order("sort_order") ]);
   const missing = (pk && pk.error && korMissing(pk.error)) || (rv && rv.error && korMissing(rv.error));
   const soBy = new Map((sos||[]).map(x=>[String(x.contract_number), x])); const mBy = new Map((mtcs||[]).map(m=>[String(m.contract_number), m]));
@@ -60442,41 +60550,386 @@ async function korLoad(){
   const rows = new Map();
   for(const p of (O.pend||[])){ const cn = String(p.cn); const so = soBy.get(cn)||{}; const d = p.del && p.del.delivery_date ? String(p.del.delivery_date).slice(0,10) : "";
     rows.set(cn, { cn, client:p.client||so.customer_name||"", ccy:p.ccy, val:p.val, approx:p.approx, sKey:p.sKey, stage: OBS_LABEL[p.sKey] || p.sLabel || p.sKey || "", with: await withFor(p.sKey),
-      d, days: dayN(d), state: p.del && p.del.delivery_state, hold: !!(p.x && p.x.hold), is32: qcHeavy(so, mBy.get(cn)).is32, onBoard:true }); }
+      d, days: dayN(d), state: p.del && p.del.delivery_state, hold: !!(p.x && p.x.hold), is32: qcHeavy(so, mBy.get(cn)).is32, onBoard:true, advRec:p.advRec||0, advCcy:p.advCcy }); }
   const picks = (pk && !pk.error && pk.data) || [];
   picks.forEach(x=>{ const cn = String(x.contract_number); if(rows.has(cn)) return; const so = soBy.get(cn)||{};
-    rows.set(cn, { cn, client:so.customer_name||"", ccy:"", val:null, stage: so.status ? "Not on the pending board — status "+so.status : "Contract not found", with:"", d:"", days:null, is32: qcHeavy(so, mBy.get(cn)).is32, onBoard:false }); });
+    rows.set(cn, { cn, client:so.customer_name||"", ccy:"", val:null, sKey:"", stage: so.status ? "Not on the pending board — status "+so.status : "Contract not found", with:"", d:"", days:null, is32: qcHeavy(so, mBy.get(cn)).is32, onBoard:false }); });
+  // insights inputs: document board, RFIs, despatched-unpaid lots
+  let docItems = []; try{ const d = await docBoardLoad(); docItems = (d && d.items) || []; }catch(e){}
+  const docBy = new Map(); docItems.forEach(it=>{ const k = String(it.ct||"").trim(); if(!rows.has(k)) return; if(!docBy.has(k)) docBy.set(k, []); docBy.get(k).push(it); });
+  let rfis = []; try{ rfis = await fetchPaged(()=>sb.from("qc_rfi_tbl").select("*")); }catch(e){}
+  const rfiBy = new Map(); (rfis||[]).forEach(x=>{ const k = String(x.contract_number); if(!rows.has(k)) return; if(!rfiBy.has(k)) rfiBy.set(k, []); rfiBy.get(k).push(x); });
+  const despBy = new Map(); (O.desp||[]).filter(d=>!d.paidAt).forEach(d=>{ const k = String(d.cn); if(!despBy.has(k)) despBy.set(k, []); despBy.get(k).push(d); });
+  // 2026-12-08T07:00:00Z: committed delivery (with how it was worked out) and the delivery by PO (with the clause)
+  try{ const cns = Array.from(rows.keys()); let dv = []; for(let i=0;i<cns.length;i+=150){ const q = await delQ().select("*").in("contract_number",cns.slice(i,i+150)); dv = dv.concat((q && q.data)||[]); }
+    const dvBy = new Map(dv.map(x=>[String(x.contract_number), x])); let calc = new Map(); try{ calc = (await delClockCalc(cns)).out; }catch(e){}
+    rows.forEach(r=>{ const v = dvBy.get(r.cn), so = soBy.get(r.cn)||{}; r.how = delClockBadge(v, calc.get(r.cn)); const po = delByPo(v, so); r.poD = po.d; r.poClause = po.clause;
+      if(!r.d && v && v.delivery_date){ r.d = String(v.delivery_date).slice(0,10); r.days = dayN(r.d); r.state = v.delivery_state; } }); }catch(e){ console.warn("kor delivery", e); }
+  rows.forEach(r=>{ r.ins = korSecs(r, docBy.get(r.cn), rfiBy.get(r.cn), despBy.get(r.cn), today); });
   const reviews = (rv && !rv.error && rv.data) || [];
-  const last = new Map(); reviews.forEach(r=>{ if(r.removed_at) return; const k = String(r.contract_number); if(!last.has(k)) last.set(k, r); });
+  const tids = Array.from(new Set(reviews.map(x=>x.task_id).filter(Boolean))); const tst = new Map();
+  for(let i=0;i<tids.length;i+=150){ try{ const r = await sb.from("task_tbl").select("id,status").in("id",tids.slice(i,i+150)); (r.data||[]).forEach(t=>tst.set(String(t.id), t.status)); }catch(e){} }
+  reviews.forEach(x=>{ x._open = !!x.task_id && !x.removed_at && tst.get(String(x.task_id))!=="done"; });
+  const last = new Map(), cnt = new Map(); reviews.forEach(r=>{ if(r.removed_at) return; const k = String(r.contract_number); if(!last.has(k)) last.set(k, r); const c = cnt.get(k) || { n:0, open:0 }; c.n++; if(r._open) c.open++; cnt.set(k, c); });
   const open = (sos||[]).filter(qcOpenSo).map(x=>({ cn:String(x.contract_number), client:x.customer_name||"" })).sort((a,b)=>b.cn.localeCompare(a.cn));
-  return { rows, picks: new Set(picks.map(x=>String(x.contract_number))), reviews, last, posts:(posts && posts.data)||[], open, missing, today };
+  return { rows, picks: new Set(picks.map(x=>String(x.contract_number))), reviews, last, cnt, posts:(posts && posts.data)||[], open, missing, today };
 }
+// production detail for the panel: route cards and how far each has gone
+async function korProd(cn){
+  const { data: cards, error } = await sb.from("route_card_tbl").select("*").eq("contract_number",String(cn)).order("item_sl_no"); if(error) throw error;
+  const ids = (cards||[]).map(c=>c.id); let cells = [];
+  if(ids.length){ const r = await sb.from("route_cell_tbl").select("card_id,step_no,piece,mark").in("card_id",ids); cells = (r.data||[]).filter(c=>c.piece==null || c.piece>=0); }
+  return (cards||[]).map(c=>{ const steps = (c.steps||[]).filter(s=>!s.off); const qty = Math.max(1, Number(c.qty)||1);
+    const doneOf = (st)=> new Set(cells.filter(x=>x.card_id===c.id && Number(x.step_no)===Number(st.n) && x.mark).map(x=>x.piece)).size;
+    const per = steps.map(st=>({ name: st.s || st.name || st.t || ("Step "+(Number(st.n)+1)), done: Math.min(qty, doneOf(st)), qty }));
+    const tot = per.length*qty, dn = per.reduce((n,x)=>n+x.done,0); const now = per.find(x=>x.done<x.qty);
+    return { sl:c.item_sl_no, item:c.model||c.item||c.description||"", qty, pct: tot ? Math.round(dn*100/tot) : 0, now: now ? now.name : "All operations done", per }; });
+}
+const KOR_TH = { g:"#0b5a40", gd:"#0f6e56", gl:"#e3f3ea", gx:"#f2faf5", line:"#b9dcc8" };
+// =====================================================================================================================
+// 2026-12-08T08:00:00Z: 📅 PRODUCTION PLAN & WIP (replaces the Production_schedule Excel)
+// Rules (8 Dec 2026): production = the Excel for every month up to Oct 2026, then the Production Head's month close;
+// sales = the books (Manufacturing Sales ledger) for every month; the year's opening WIP = the books (it can't change).
+// WIP track = opening + production − sales. Order values, qty and prices come from the OAs; the stock on each order is
+// what was counted as produced. The month close (Production Head post or a Super Admin) carries balances to the next
+// month and posts Work in Process + Finished Goods to Accounts › Period Close straight away.
+// =====================================================================================================================
+const PP_SQL = "structure_production_plan_2026-12-08.sql";
+const PP_FIRST_APP_MONTH = "2026-11";
+const PP_PRE = /PR released|BOM|Purchase BOM|hold|document|approval|Code 2|not started|awaited|to be made/i;
+const PP_TH = { g:"#0b5a40", gd:"#0f6e56", gl:"#e3f3ea", line:"#b9dcc8", cream:"#fff4cf", orange:"#ffe8cc", green:"#e9f7df" };
+const ppL = (v)=> v==null || isNaN(v) ? "—" : "₹"+(Number(v)/1e5).toLocaleString("en-IN",{ minimumFractionDigits:2, maximumFractionDigits:2 })+" L";
+const ppR = (v)=> v==null || isNaN(v) ? "—" : "₹"+Math.round(Number(v)).toLocaleString("en-IN");
+const ppMon = (m)=>{ const [y,mo] = String(m).split("-").map(Number); return ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"][mo-1]+" "+y; };
+const ppNext = (m)=>{ let [y,mo] = String(m).split("-").map(Number); mo++; if(mo>12){ mo=1; y++; } return y+"-"+String(mo).padStart(2,"0"); };
+const ppPrev = (m)=>{ let [y,mo] = String(m).split("-").map(Number); mo--; if(mo<1){ mo=12; y--; } return y+"-"+String(mo).padStart(2,"0"); };
+const ppFyOf = (m)=>{ const [y,mo] = String(m).split("-").map(Number); const s = mo>=4 ? y : y-1; return { start:s+"-04", label:String(s).slice(2)+"-"+String(s+1).slice(2), months:Array.from({length:12},(_,i)=>{ const mm = 4+i; return (mm>12? s+1 : s)+"-"+String(mm>12?mm-12:mm).padStart(2,"0"); }) }; };
+const ppMissing = (e)=> /relation|does not exist|schema cache/i.test((e && e.message)||String(e||""));
+async function ppWho(user){ const { me, keys } = await myPostKeys(user); const sa = user && user.role==="super_admin";
+  return { me: me || (user && user.username) || "", sa, close: sa || keys.includes("production_manager"), reopen: sa || keys.includes("production_manager") || keys.includes("finance_director"), unlock: sa || keys.includes("production_manager") || keys.includes("finance_director") }; }
+const PP_WHO_CLOSE = { posts:["production_manager"], roles:["super_admin"], why:"only the Production Head post or a Super Admin closes the production month." };
+const PP_WHO_REOPEN = { posts:["production_manager","finance_director"], roles:["super_admin"], why:"reopening a closed month changes the WIP already posted to Accounts." };
+
+// the books: Manufacturing Sales by month (and by contract for one month), the year's opening WIP
+async function ppBooks(){
+  const L = await sb.from("acc_ledger_tbl").select("id,name,code").ilike("name","Manufacturing Sales"); if(L.error) throw L.error;
+  const led = (L.data||[])[0]; if(!led) return { led:null, byMonth:{}, lines:[], vB:new Map() };
+  const lines = await fetchPaged(()=>sb.from("acc_voucher_line_tbl").select("voucher_id,dr,cr").eq("ledger_id",led.id));
+  const ids = Array.from(new Set(lines.map(x=>x.voucher_id))); let vs = [];
+  for(let i=0;i<ids.length;i+=300){ const r = await sb.from("acc_voucher_tbl").select("id,voucher_no,voucher_date,status,is_test,src_contract").in("id",ids.slice(i,i+300)); if(r.error) throw r.error; vs = vs.concat(r.data||[]); }
+  const vB = new Map(vs.filter(v=>v.status!=="Cancelled" && !v.is_test).map(v=>[v.id,v])); const byMonth = {};
+  lines.forEach(x=>{ const v = vB.get(x.voucher_id); if(!v) return; const m = String(v.voucher_date).slice(0,7); byMonth[m] = (byMonth[m]||0)+(Number(x.cr)||0)-(Number(x.dr)||0); });
+  return { led, byMonth, lines, vB };
+}
+function ppBooksByContract(B, month){ const out = new Map(); let linked = 0, total = 0; const after = new Map();
+  B.lines.forEach(x=>{ const v = B.vB.get(x.voucher_id); if(!v) return; const vm = String(v.voucher_date).slice(0,7); const a = (Number(x.cr)||0)-(Number(x.dr)||0);
+    if(vm > month){ if(v.src_contract) after.set(String(v.src_contract), (after.get(String(v.src_contract))||0)+a); return; }
+    if(vm !== month) return; total += a;
+    if(v.src_contract){ const k = String(v.src_contract); const o = out.get(k)||{ amt:0, docs:[] }; o.amt += a; if(!o.docs.includes(v.voucher_no)) o.docs.push(v.voucher_no); out.set(k,o); linked += a; } });
+  return { by:out, linked, total, unlinked: total-linked, after };
+}
+async function ppFyOpening(fyStart){   // books: March closing of the year before + the 1 April restatement on the WIP & FG ledger
+  const prevMar = ppPrev(fyStart); let v = 0, src = "books";
+  const p = await sb.from("acc_period_tbl").select("month,wip_closing").eq("month",prevMar).maybeSingle(); if(p.data && p.data.wip_closing!=null) v += Number(p.data.wip_closing)||0;
+  const l = await sb.from("acc_ledger_tbl").select("id").eq("code",ACC_STK.wip).maybeSingle();
+  if(l.data){ const ln = await sb.from("acc_voucher_line_tbl").select("voucher_id,dr,cr").eq("ledger_id",l.data.id);
+    const ids = (ln.data||[]).map(x=>x.voucher_id); if(ids.length){ const vs = await sb.from("acc_voucher_tbl").select("id,voucher_date,status").in("id",ids);
+      const ok = new Set((vs.data||[]).filter(x=>x.status!=="Cancelled" && String(x.voucher_date)===fyStart+"-01").map(x=>x.id));
+      (ln.data||[]).forEach(x=>{ if(ok.has(x.voucher_id)) v += (Number(x.dr)||0)-(Number(x.cr)||0); }); } }
+  return { v, src };
+}
+// the year: production (Excel history + closed app months + the open month so far), sales (books), WIP track
+async function ppYear(fyStart, months, B, openLinesSum){
+  const fy = ppFyOf(fyStart); const M = new Map((months||[]).map(m=>[m.month,m]));
+  const preBooks = !Object.keys(B.byMonth).some(k=>k<=fy.months[11] && k>=fy.months[0]);
+  let open = { v:0, src:"books" };
+  if(preBooks){ const o = M.get(ppPrev(fy.start)); open = { v: o && o.wip_close!=null ? Number(o.wip_close) : 0, src:"Excel (before the books)" }; }
+  else open = await ppFyOpening(fy.start);
+  let w = open.v; const rows = fy.months.map(m=>{ const r = M.get(m)||{}; const isOpen = r.status==="open";
+    const prod = isOpen ? (openLinesSum||0) : (r.production==null ? null : Number(r.production));
+    const sales = preBooks ? (r.sales_pre_books==null ? null : Number(r.sales_pre_books)) : (B.byMonth[m]!=null ? B.byMonth[m] : (r.status ? 0 : null));
+    const has = r.status || sales!=null; if(has){ w = w + (prod||0) - (sales||0); }
+    return { m, prod, sales, wip: has ? w : null, note:r.note||"", status:r.status||"", src: r.status==="history" ? "Excel" : r.status ? "app" : "" }; });
+  return { fy, open, rows, preBooks };
+}
+
+async function ppRouteMap(cns){   // route-card % per contract (all Sl Nos together)
+  const out = new Map(); if(!cns.length) return out;
+  const cards = await woIn("route_card_tbl","id,contract_number,qty,steps","contract_number",cns,150).catch(()=>[]); if(!cards.length) return out;
+  const cells = await woIn("route_cell_tbl","card_id,step_no,piece,mark","card_id",cards.map(c=>c.id),150).catch(()=>[]);
+  const byCard = new Map(); cells.forEach(c=>{ if(c.piece!=null && c.piece<0) return; if(!c.mark) return; const k = c.card_id+"|"+c.step_no; if(!byCard.has(k)) byCard.set(k,new Set()); byCard.get(k).add(c.piece); });
+  const acc = new Map(); cards.forEach(c=>{ const steps = (c.steps||[]).filter(s=>!s.off); const q = Math.max(1, Number(c.qty)||1); const tot = steps.length*q;
+    const dn = steps.reduce((n,st)=>n+Math.min(q, (byCard.get(c.id+"|"+st.n)||new Set()).size),0); const k = String(c.contract_number); const a = acc.get(k)||{ t:0, d:0 }; a.t += tot; a.d += dn; acc.set(k,a); });
+  acc.forEach((a,k)=>out.set(k, a.t ? Math.round(a.d*100/a.t) : 0)); return out;
+}
+async function ppFx(cns){ const out = new Map(); if(!cns.length) return out;
+  const e = await woIn("estimates","reference_number,po_price_fx,po_price_currency","reference_number",cns,150).catch(()=>[]);
+  e.forEach(x=>{ if(x.po_price_currency && x.po_price_currency!=="INR" && Number(x.po_price_fx)>0 && !out.has(String(x.reference_number))) out.set(String(x.reference_number), Number(x.po_price_fx)); }); return out; }
+
+async function ppLoad(){
+  const mr = await sb.from("prod_month_tbl").select("*").order("month"); if(mr.error){ if(ppMissing(mr.error)) return { missing:true }; throw mr.error; }
+  const months = mr.data||[]; const openM = (months.find(m=>m.status==="open")||{}).month || null;
+  const B = await ppBooks();
+  let lines = []; if(openM){ const lr = await sb.from("prod_month_line_tbl").select("*").eq("month",openM); if(lr.error) throw lr.error; lines = lr.data||[]; }
+  const OM = await omLoad(); const pend = OM.pend||[];
+  let calc = new Map(); try{ calc = (await delClockCalc(null)).out; }catch(e){}
+  const so = await fetchPaged(()=>sb.from("sale_order_tbl").select("contract_number,customer_name,status,basis_value,basis_currency,created_at"));
+  const soBy = new Map(so.map(s=>[String(s.contract_number), s]));
+  const bk = openM ? ppBooksByContract(B, openM) : { by:new Map(), linked:0, total:0, unlinked:0, after:new Map() };
+  const lineBy = new Map(lines.map(l=>[String(l.contract_number), l]));
+  const cns = Array.from(new Set([...pend.map(p=>String(p.cn)), ...lines.map(l=>String(l.contract_number)), ...Array.from(bk.by.keys())]));
+  const fx = await ppFx(cns); const route = await ppRouteMap(cns);
+  const pendBy = new Map(pend.map(p=>[String(p.cn), p]));
+  const rows = [], unsched = [];
+  cns.forEach(cn=>{ const p = pendBy.get(cn), s = soBy.get(cn)||{}, l = lineBy.get(cn)||{}, b = bk.by.get(cn);
+    const ccy = p ? p.ccy : (s.basis_currency||"INR"); const f = ccy && ccy!=="INR" ? (fx.get(cn)||null) : 1;
+    const shipped = b ? b.amt : 0;
+    const pendVal = p ? Number(p.val)||0 : 0; const pendInr = f ? pendVal*f : null;
+    const value = (pendInr!=null ? pendInr : 0) + shipped + (bk.after.get(cn)||0);   // still to ship today + shipped in the month and after it (books)
+    const stock = Number(l.stock_open)||0;
+    const c = calc.get(cn); const waiting = c && c.needC2 && !c.c2;
+    if(waiting && !stock && !shipped && !(Number(l.produced)>0)){ unsched.push({ cn, client:(p&&p.client)||s.customer_name||"", value: pendInr, ccy, c, since:(s.created_at||"").slice(0,10), adv: c.needAdv ? (c.advAt ? "received "+fmtDMY(c.advAt) : "awaited") : "no advance" }); return; }
+    const stage = p ? (p.sLabel||"") : (/clos/i.test(s.status||"") ? "Closed" : "Shipped / closed");
+    const closed = !p;
+    const pct = route.get(cn);
+    let sug = l.suggested!=null ? Number(l.suggested) : (PP_PRE.test(stage) || closed ? 0 : Math.max(0, Math.round((pct||0)*value/100) - stock));
+    if(shipped > stock + sug) sug = Math.round(shipped - stock);
+    const produced = l.produced!=null ? Number(l.produced) : sug;
+    rows.push({ cn, client:(p&&p.client)||s.customer_name||"", ccy, fxMissing: f==null, value, stock, shipped, docs: b ? b.docs : [], stage, closed, pct, sug, produced, reason:l.reason||"", saved: l.produced!=null, by:l.edited_by||"", draft: /draft/i.test(s.status||"") });
+  });
+  rows.sort((a,b)=>(b.value||0)-(a.value||0));
+  unsched.sort((a,b)=>(b.value||0)-(a.value||0));
+  let opening = null; if(openM){ const yc = await ppYear(ppFyOf(openM).start, months, B, 0); const pr = yc.rows.find(x=>x.m===ppPrev(openM)); opening = ppFyOf(openM).start===openM ? yc.open.v : (pr && pr.wip!=null ? pr.wip : null); }
+  return { months, openM, lines, B, bk, rows, unsched, opening, missing:false };
+}
+
+function ProductionPlanScreen({ user }){
+  const [D,setD] = useState(null); const [err,setErr] = useState(""); const [tab,setTab] = useState("m"); const [W,setW] = useState(null);
+  const [edits,setEdits] = useState({}); const [msg,setMsg] = useState(""); const [busy,setBusy] = useState(false); const [q,setQ] = useState(""); const [filt,setFilt] = useState("all");
+  const [fy,setFy] = useState(null); const [Y,setY] = useState(null); const [ask,setAsk] = useState(null);
+  const load = async()=>{ setErr(""); try{ const d = await ppLoad(); setD(d); setEdits({}); }catch(e){ setErr(e.message||String(e)); } };
+  useEffect(()=>{ load(); ppWho(user).then(setW); },[]);
+  const fyNow = D && !D.missing ? (D.openM || PP_FIRST_APP_MONTH) : PP_FIRST_APP_MONTH;
+  useEffect(()=>{ if(!D || D.missing) return; const start = fy || ppFyOf(fyNow).start; const sum = (D.rows||[]).reduce((n,r)=>n+(prodOf(r)||0),0);
+    ppYear(start, D.months, D.B, sum).then(setY).catch(e=>setErr(e.message||String(e))); },[D, fy]);
+  if(err) return h("div",{style:{padding:20,color:"#a3312a"}},"✗ "+err);
+  if(!D) return h("div",{style:{padding:20,color:colors.muted}},"Loading the production plan…");
+  if(D.missing) return h("div",{style:{padding:20,maxWidth:720,lineHeight:1.6}},h("b",null,"The production plan is not set up yet."),h("br"),"Run "+PP_SQL+" (and the data SQL that comes with it) in Supabase SQL Editor, then reload. A Super Admin can do this.");
+  const dirty = Object.keys(edits).length>0;
+  function prodOf(r){ const e = edits[r.cn]; return e && e.v!=="" && e.v!=null ? Number(e.v) : r.produced; }
+  const closeOf = (r)=> r.stock + (prodOf(r)||0) - r.shipped;
+  const balOf = (r)=> r.closed ? 0 : Math.max(0, r.value - r.stock - (prodOf(r)||0));
+  const full = (r)=> r.value>0 && r.stock + (prodOf(r)||0) >= r.value - 1;
+  const M = D.openM;
+  const opening = D.opening;
+  const S = (f)=> D.rows.reduce((n,r)=>n+(f(r)||0),0);
+  const stockSum = S(r=>r.stock), prodSum = S(r=>prodOf(r)), shipLinked = S(r=>r.shipped);
+  const salesMonth = M ? (D.B.byMonth[M]||0) : 0; const adj = opening!=null ? opening - stockSum : 0;
+  const closeTrack = opening!=null ? opening + prodSum - salesMonth : null;
+  const short = D.rows.filter(r=>r.shipped > r.stock + (prodOf(r)||0) + 1);
+  const pass = (r)=>{ const s = q.trim().toLowerCase(); if(s && !(r.cn+" "+r.client).toLowerCase().includes(s)) return false;
+    return filt==="all" || (filt==="made"&&prodOf(r)>0) || (filt==="part"&&prodOf(r)>0&&balOf(r)>0) || (filt==="ship"&&r.shipped>0) || (filt==="ready"&&full(r)&&closeOf(r)>0) || (filt==="zero"&&!prodOf(r)&&!r.stock) || (filt==="stock"&&r.stock>0) || (filt==="short"&&r.shipped>r.stock+(prodOf(r)||0)+1); };
+  const shown = D.rows.filter(pass);
+  const saveEdits = async()=>{ if(!W || !W.close){ noPermission("enter the month's production", PP_WHO_CLOSE); return false; }
+    const bad = Object.entries(edits).filter(([cn,e])=>{ const r = D.rows.find(x=>x.cn===cn); return r && Number(e.v)!==Number(r.sug) && !(e.why||r.reason||"").trim(); });
+    if(bad.length){ setMsg("✗ Give a reason where you changed the app's suggestion: "+bad.map(b=>b[0]).join(", ")+"."); return false; }
+    setBusy(true); const now = new Date().toISOString();
+    const rows = Object.entries(edits).map(([cn,e])=>{ const r = D.rows.find(x=>x.cn===cn)||{}; return { month:M, contract_number:cn, produced: Math.max(0,Number(e.v)||0), suggested: r.sug, stock_open: r.stock||0, reason:(e.why!=null?e.why:r.reason)||null, edited_by:W.me, edited_at:now }; });
+    const r = await sb.from("prod_month_line_tbl").upsert(rows, { onConflict:"month,contract_number" }); setBusy(false);
+    if(r.error){ setMsg("✗ "+r.error.message); return false; }
+    setMsg("✓ Saved "+rows.length+" line"+(rows.length>1?"s":"")+"."); await load(); return true; };
+  const accState = async(m)=>{ const p = await sb.from("acc_period_tbl").select("*").eq("month",m).maybeSingle(); return p.data||null; };
+  const lockedMsg = async(m)=>{ await loadPostPeople(true); const names = Array.from(new Set([...postHolders("finance_director"), ...postHolders("production_manager"), ...(await superAdminNames().catch(()=>[]))]));
+    return ppMon(m)+" is locked in Accounts › Period Close, so its WIP can't be posted. Ask "+(names.length?names.join(" or "):"a Super Admin")+" ("+postLabel("finance_director")+", "+postLabel("production_manager")+" or a Super Admin) to unlock it — the Unlock button is on this screen for them."; };
+  const unlockAcc = async(m)=>{ if(!W || !W.unlock){ noPermission("unlock "+ppMon(m)+" in Accounts", PP_WHO_REOPEN); return; }
+    const why = prompt("Why unlock "+ppMon(m)+" in Accounts? (shown in Period Close)"); if(!why || !why.trim()) return;
+    const r = await sb.from("acc_period_tbl").update({ status:"Open", unlock_reason:why.trim(), unlocked_by:W.me, unlocked_at:new Date().toISOString() }).eq("month",m);
+    if(r.error){ setMsg("✗ "+r.error.message); return; } try{ await accLog(user,"period",m,"unlock","Unlocked from Production plan: "+why.trim()); }catch(e){} setMsg("✓ "+ppMon(m)+" unlocked in Accounts."); };
+  const doClose = async(force)=>{ setMsg("");
+    if(!W || !W.close){ noPermission("close "+ppMon(M), PP_WHO_CLOSE); return; }
+    if(dirty){ const ok = await saveEdits(); if(!ok) return; }
+    const ap = await accState(M); if(ap && ap.status==="Locked"){ setAsk({ kind:"locked", text: await lockedMsg(M) }); return; }
+    if(short.length && !force){ setAsk({ kind:"short" }); return; }
+    setBusy(true);
+    try{ const d = D; const now = new Date().toISOString();
+      // save every line of the month as it stands (suggestions too), so the month is complete
+      const all = d.rows.map(r=>({ month:M, contract_number:r.cn, stock_open:r.stock||0, produced:Math.max(0,prodOf(r)||0), suggested:r.sug, reason:(edits[r.cn]&&edits[r.cn].why)||r.reason||null, edited_by: r.saved ? r.by : W.me, edited_at: now }));
+      let x = await sb.from("prod_month_line_tbl").upsert(all, { onConflict:"month,contract_number" }); if(x.error) throw x.error;
+      const prod = all.reduce((n,r)=>n+r.produced,0); const closeV = Math.round(((opening||0) + prod - salesMonth)*100)/100;
+      let fg = Math.round(d.rows.reduce((n,r)=>n+(full(r) ? Math.max(0, r.stock + (prodOf(r)||0) - r.shipped) : 0),0)*100)/100;
+      if(fg > closeV) fg = Math.max(0, closeV); const wipV = Math.round((closeV - fg)*100)/100;
+      // Accounts › Period Close: Work in Process + Finished Goods (Components and Sub-assemblies stay with Accounts)
+      const by = "Production close — "+W.me;
+      if(M >= STK_SPLIT_FROM){ x = await sb.from("acc_period_stock_tbl").upsert([{ month:M, type_code:"WIP", closing:wipV, by_user:by, at:now },{ month:M, type_code:"FG", closing:fg, by_user:by, at:now }], { onConflict:"month,type_code" }); if(x.error) throw x.error; }
+      const others = M >= STK_SPLIT_FROM ? await sb.from("acc_period_stock_tbl").select("type_code,closing").eq("month",M).in("type_code",["CMP","SUB"]) : { data:[] };
+      const oth = (others.data||[]).reduce((n,r)=>n+(Number(r.closing)||0),0);
+      x = await sb.from("acc_period_tbl").upsert({ month:M, wip_closing: Math.round((closeV+oth)*100)/100, wip_by:by, wip_at:now, wip_note:"From the Production close: opening "+ppR(opening)+" + production "+ppR(prod)+" − sales (books) "+ppR(salesMonth)+" = "+ppR(closeV)+(oth?" + Components/Sub-assemblies "+ppR(oth):"") }, { onConflict:"month" }); if(x.error) throw x.error;
+      x = await sb.from("prod_month_tbl").update({ status:"closed", production:prod, wip_close:closeV, fg_close:fg, wip_part:wipV, closed_by:W.me, closed_at:now }).eq("month",M); if(x.error) throw x.error;
+      // carry forward: what is made and not shipped opens the next month as stock
+      const N = ppNext(M); const nRow = d.months.find(z=>z.month===N); x = nRow ? await sb.from("prod_month_tbl").update({ status:"open" }).eq("month",N).neq("status","closed") : await sb.from("prod_month_tbl").insert({ month:N, status:"open" }); if(x.error) throw x.error;
+      const nx = await sb.from("prod_month_line_tbl").select("contract_number,produced,suggested,reason,edited_by,edited_at").eq("month",N); const have = new Map((nx.data||[]).map(r=>[String(r.contract_number),r]));
+      const carry = d.rows.map(r=>({ r, c: Math.max(0, Math.round((r.stock + (prodOf(r)||0) - r.shipped)*100)/100) })).filter(o=>o.c>0 || have.has(o.r.cn));
+      if(carry.length){ x = await sb.from("prod_month_line_tbl").upsert(carry.map(o=>{ const h0 = have.get(o.r.cn)||{}; return { month:N, contract_number:o.r.cn, stock_open:o.c, produced:h0.produced==null?null:h0.produced, suggested:h0.suggested==null?null:h0.suggested, reason:h0.reason||null, edited_by:h0.edited_by||null, edited_at:h0.edited_at||null }; }), { onConflict:"month,contract_number" }); if(x.error) throw x.error; }
+      try{ await accLog(user,"period",M,"wip from production","WIP & FG "+ppMon(M)+": "+ppR(closeV)+" (WIP "+ppR(wipV)+", FG "+ppR(fg)+") posted by the Production close"); }catch(e){}
+      try{ await logAudit("UPDATE","prod_month_tbl",M,"Production month closed: "+ppMon(M)+" production "+ppR(prod)+", WIP & FG "+ppR(closeV)+" posted to Accounts; balances carried to "+ppMon(N), W.me, null, null); }catch(e){}
+      setBusy(false); setAsk(null); setMsg("✓ "+ppMon(M)+" closed. WIP & FG "+ppL(closeV)+" posted to Accounts › Period Close (WIP "+ppL(wipV)+" · FG "+ppL(fg)+"). Balances carried to "+ppMon(N)+".");
+      await load();
+    }catch(e){ setBusy(false); setMsg("✗ Could not close: "+(e.message||e)+(ppMissing(e)?" — run "+PP_SQL+" first.":"")); } };
+  const reopen = async(m)=>{ if(!W || !W.reopen){ noPermission("reopen "+ppMon(m), PP_WHO_REOPEN); return; }
+    const nx = D.months.find(x=>x.month===ppNext(m)); if(nx && nx.status==="closed"){ alert(ppMon(ppNext(m))+" is already closed. Reopen "+ppMon(ppNext(m))+" first, then "+ppMon(m)+"."); return; }
+    const ap = await accState(m); if(ap && ap.status==="Locked"){ setAsk({ kind:"locked", text: await lockedMsg(m), m }); return; }
+    const why = prompt("Why reopen "+ppMon(m)+"? The WIP posted to Accounts is posted again when it is closed."); if(!why || !why.trim()) return;
+    const r = await sb.from("prod_month_tbl").update({ status:"open", reopened_by:W.me, reopened_at:new Date().toISOString(), reopen_reason:why.trim() }).eq("month",m);
+    if(r.error){ setMsg("✗ "+r.error.message); return; }
+    if(nx && nx.status==="open"){ await sb.from("prod_month_tbl").update({ status:"waiting" }).eq("month",ppNext(m)); }
+    try{ await logAudit("UPDATE","prod_month_tbl",m,"Production month reopened: "+why.trim(), W.me, null, null); }catch(e){}
+    setMsg("✓ "+ppMon(m)+" reopened."); load(); };
+  const exportXl = ()=>{ exportRowsToExcel([{label:"Contract",get:r=>r.cn},{label:"Client",get:r=>r.client},{label:"Stage",get:r=>r.stage},{label:"Order value (INR)",get:r=>Math.round(r.value)},{label:"Stock at start",get:r=>Math.round(r.stock)},{label:"Production this month",get:r=>Math.round(prodOf(r)||0)},{label:"App suggestion",get:r=>Math.round(r.sug)},{label:"Reason",get:r=>(edits[r.cn]&&edits[r.cn].why)||r.reason||""},{label:"Shipped (books)",get:r=>Math.round(r.shipped)},{label:"Stock at close",get:r=>Math.round(closeOf(r))},{label:"Still to make",get:r=>Math.round(balOf(r))}], shown, "Production "+(M||""), "Production_plan_"+(M||"")+".xlsx"); };
+  const pdf = ()=>{ try{ const { jsPDF } = window.jspdf; const doc = new jsPDF({ orientation:"landscape", unit:"mm", format:"a4" });
+      doc.setFontSize(14); doc.text("Production plan & WIP — "+(M?ppMon(M):""), 12, 14); doc.setFontSize(9); doc.text("Opening "+ppR(opening)+" · production "+ppR(prodSum)+" · sales (books) "+ppR(salesMonth)+" · closing "+ppR(closeTrack)+" · printed "+fmtDMY(new Date().toISOString().slice(0,10))+" by "+(user.username||""), 12, 20);
+      doc.autoTable({ startY:24, head:[["Contract","Client","Stage","Order value","Stock at start","Production","Shipped","Stock at close","Still to make"]], body: shown.map(r=>[r.cn, r.client, r.stage, ppR(r.value), ppR(r.stock), ppR(prodOf(r)), ppR(r.shipped), ppR(closeOf(r)), ppR(balOf(r))]), theme:"grid", styles:{ fontSize:8, cellPadding:1.5 }, headStyles:{ fillColor:[15,110,86], textColor:[255,255,255] } });
+      pdfShow(doc, "Production_plan_"+(M||"")+".pdf"); }catch(e){ setMsg("✗ Could not make the PDF: "+(e.message||e)); } };
+
+  const tile = (k,l,v,s)=> h("div",{key:k,onClick:()=>setFilt(k),style:{background:"#fff",border:"1px solid "+(filt===k?PP_TH.gd:PP_TH.line),outline:filt===k?"2px solid "+PP_TH.gd:"none",borderRadius:10,padding:"9px 12px",cursor:"pointer",minWidth:150,flex:1}},
+    h("div",{style:{fontSize:12,color:colors.muted,fontWeight:600}},l), h("div",{style:{fontSize:19,fontWeight:900,color:PP_TH.g}},v), h("div",{style:{fontSize:11.5,color:colors.muted}},s));
+  const th = { background:PP_TH.g, color:"#fff", textAlign:"left", fontSize:12.5, padding:"8px", position:"sticky", top:0 };
+  const td = { padding:"7px 8px", borderBottom:"1px solid #e4ece7", verticalAlign:"top", fontSize:13.5 };
+  const num = { ...td, textAlign:"right", whiteSpace:"nowrap" };
+  const tabBtn = (k,l,c)=> h("div",{key:k,"data-testid":"pp-tab-"+k,onClick:()=>setTab(k),style:{padding:"9px 16px",fontWeight:800,cursor:"pointer",borderRadius:"8px 8px 0 0",background:tab===k?PP_TH.gd:"transparent",color:tab===k?"#fff":PP_TH.g}}, l, c!=null ? h("span",{style:{marginLeft:6,fontSize:12,background:tab===k?"#fff":PP_TH.gl,color:PP_TH.g,borderRadius:10,padding:"0 7px"}},c) : null);
+  const chips = [["all","All"],["stock","Carried in"],["made","Made this month"],["part","Part done → next month"],["ready","Ready, not shipped"],["ship","Shipped"],["zero","Not started"],["short","Shipped more than made"]];
+
+  const monthView = !M ? h("div",{style:{padding:14,color:colors.muted}},"No month is open.") : h("div",null,
+    h("div",{style:{display:"flex",gap:10,alignItems:"center",flexWrap:"wrap",marginBottom:10}},
+      h("b",{style:{fontSize:16,color:PP_TH.g}},ppMon(M)+" — open"),
+      h("input",{"data-testid":"pp-q",value:q,onChange:e=>setQ(e.target.value),placeholder:"Contract or client…",style:{...inputStyle,width:230}}),
+      h("span",{style:{marginLeft:"auto",fontSize:12.5,color:colors.muted}},"Only ",h("b",null,"Production this month")," is entered — by the "+postLabel("production_manager")+" post or a Super Admin."),
+      h("button",{style:btnSecondary,onClick:exportXl},"Excel"), h("button",{style:btnSecondary,onClick:pdf},"PDF"),
+      h("button",{"data-testid":"pp-save",disabled:!dirty||busy,style:{...btnSecondary,opacity:dirty?1:0.5},onClick:saveEdits},dirty?"Save entries":"Saved"),
+      h("button",{"data-testid":"pp-close",disabled:busy,style:permBtnStyle(W&&W.close,btnPrimary),onClick:()=>doClose(false)},"🔒 Close "+ppMon(M))),
+    msg ? h("div",{"data-testid":"pp-msg",style:{margin:"6px 0 10px",fontWeight:700,color:/^✓/.test(msg)?PP_TH.g:"#a3312a"}},msg) : null,
+    h("div",{style:{display:"flex",gap:10,flexWrap:"wrap",marginBottom:10}},
+      tile("all","Opening WIP "+ppMon(M), ppL(opening), "the track: "+(Y?("FY "+Y.fy.label+" opening "+ppL(Y.open.v)+" (books)"):"")),
+      tile("made","Production this month", ppL(prodSum), "entered by the "+postLabel("production_manager")),
+      tile("ship","Sales (books)", ppL(salesMonth), "linked to orders "+ppL(shipLinked)+(Math.abs(salesMonth-shipLinked)>1?" · not linked "+ppL(salesMonth-shipLinked):"")),
+      tile("ready","Closing WIP & FG", ppL(closeTrack), "opening + production − sales"),
+      tile("part","Still to make", ppL(S(balOf)), D.rows.filter(r=>balOf(r)>0).length+" orders → next month"),
+      short.length ? tile("short","Shipped more than made", short.length, "raise the production or explain") : null),
+    Math.abs(adj)>1 ? h("div",{"data-testid":"pp-adj",style:{background:PP_TH.cream,border:"1px solid #e8cf7a",borderRadius:8,padding:"8px 12px",fontSize:13,color:"#5a4300",marginBottom:10}},
+      h("b",null,"Reconciliation: "),"the stock on the orders adds up to "+ppL(stockSum)+"; the books' track says "+ppL(opening)+" at the start of "+ppMon(M)+". The difference ("+ppL(adj)+") is carried as one line — the books win.") : null,
+    h("div",{style:{display:"flex",gap:6,flexWrap:"wrap",marginBottom:8}}, chips.map(([k,l])=>h("span",{key:k,onClick:()=>setFilt(k),style:{fontSize:12.5,fontWeight:700,padding:"4px 10px",borderRadius:14,border:"1px solid "+PP_TH.line,background:filt===k?PP_TH.g:"#fff",color:filt===k?"#fff":PP_TH.g,cursor:"pointer"}},l))),
+    h("div",{style:{fontSize:12,color:colors.muted,margin:"0 0 6px"}},h("span",{style:{display:"inline-block",width:12,height:12,background:PP_TH.green,border:"1px solid #9bd18a",marginRight:4,verticalAlign:-2}}),"Shipped this month (books)  ",h("span",{style:{display:"inline-block",width:12,height:12,background:PP_TH.cream,border:"1px solid #e8cf7a",margin:"0 4px 0 12px",verticalAlign:-2}}),"Made in full, not shipped  ",h("span",{style:{display:"inline-block",width:12,height:12,background:"#e6efff",border:"1px solid #9db8ef",margin:"0 4px 0 12px",verticalAlign:-2}}),"Part done — balance moves to "+ppMon(ppNext(M))),
+    h("div",{style:{overflowX:"auto"}}, h("table",{"data-testid":"pp-table",style:{borderCollapse:"collapse",width:"100%",background:"#fff",border:"1px solid "+PP_TH.line}},
+      h("thead",null,h("tr",null,["Contract · client","Stage in the app","Order value","Stock at start","Production this month","Shipped (books)","Stock at close","Still to make"].map((x,i)=>h("th",{key:i,style:{...th,textAlign:i>=2?"right":"left",background:i===4?PP_TH.gd:PP_TH.g}},x,i===4?h("span",{style:{color:"#ffb3ad"}}," *"):null)))),
+      h("tbody",null, shown.map(r=>{ const p = prodOf(r); const e = edits[r.cn]; const changed = e && Number(e.v)!==Number(r.sug); const bal = balOf(r);
+        const bg = r.shipped>0 ? PP_TH.green : full(r) && closeOf(r)>0 ? PP_TH.cream : p>0 && bal>0 ? "#f3f7ff" : "#fff";
+        return h("tr",{key:r.cn,"data-testid":"pp-row-"+r.cn,style:{background:bg}},
+          h("td",{style:td},h("b",null,r.cn),r.draft?h("span",{style:{fontSize:11,marginLeft:6,background:"#eceef1",borderRadius:9,padding:"1px 7px"}},"draft"):null,h("br"),r.client, r.fxMissing?h("div",{style:{fontSize:11.5,color:"#a3312a",fontWeight:700}},"⚠ no exchange rate on the OA — value can't be shown in ₹; correct the OA"):null),
+          h("td",{style:{...td,fontSize:12.5}},r.stage, r.pct!=null?h("div",{style:{fontSize:11.5,color:colors.muted}},"route cards "+r.pct+"%"):null),
+          h("td",{style:num},ppR(r.value)),
+          h("td",{style:num},r.stock?ppR(r.stock):"—"),
+          h("td",{style:{...num,background:"#f2faf5",minWidth:210}},
+            h("input",{"data-testid":"pp-in-"+r.cn,type:"number",min:0,value:e?e.v:(p==null?"":Math.round(p)),disabled:!(W&&W.close),onChange:ev=>{ const v = ev.target.value; setEdits(s=>({ ...s, [r.cn]:{ ...(s[r.cn]||{}), v } })); setMsg(""); },style:{...inputStyle,width:130,textAlign:"right",fontWeight:700,outline: r.shipped > r.stock + (p||0) + 1 ? "2px solid #c9372c" : "none"}}),
+            h("div",{style:{fontSize:11,color:colors.muted,whiteSpace:"normal"}},"suggested "+ppR(r.sug)+(r.saved && !e ? " · entered by "+(r.by||"") : "")),
+            (changed || (r.reason && !e)) ? h("input",{"data-testid":"pp-why-"+r.cn,placeholder:"Reason for the change *",value:e && e.why!=null ? e.why : r.reason,onChange:ev=>{ const why = ev.target.value; setEdits(s=>({ ...s, [r.cn]:{ ...(s[r.cn]||{ v: Math.round(p||0) }), why } })); },style:{...inputStyle,width:200,marginTop:3,fontSize:12}}) : null),
+          h("td",{style:num},r.shipped?ppR(r.shipped):"—", r.docs.length?h("div",{style:{fontSize:11,color:colors.muted}},r.docs.join(", ")):null),
+          h("td",{style:num},ppR(closeOf(r))),
+          h("td",{style:num}, r.closed ? h("span",{style:{fontSize:11.5,fontWeight:800,color:"#256b16"}},"order closed") : bal ? h("b",null,ppR(bal)) : h("span",{style:{fontSize:11.5,fontWeight:800,color:"#256b16"}},"nothing left"))); })),
+      h("tfoot",null,h("tr",{style:{background:PP_TH.gl,fontWeight:900}},h("td",{style:td,colSpan:2},"Total ("+shown.length+" of "+D.rows.length+")"),h("td",{style:num},ppR(shown.reduce((n,r)=>n+r.value,0))),h("td",{style:num},ppR(shown.reduce((n,r)=>n+r.stock,0))),h("td",{style:num},ppR(shown.reduce((n,r)=>n+(prodOf(r)||0),0))),h("td",{style:num},ppR(shown.reduce((n,r)=>n+r.shipped,0))),h("td",{style:num},ppR(shown.reduce((n,r)=>n+closeOf(r),0))),h("td",{style:num},ppR(shown.reduce((n,r)=>n+balOf(r),0))))))));
+
+  const unView = h("div",null,
+    h("div",{style:{background:PP_TH.gl,border:"1px solid "+PP_TH.line,borderRadius:8,padding:"9px 12px",fontSize:13,color:PP_TH.g,marginBottom:10}},"An order waits here while its OA needs a GAD or an ITP that has not reached Code 2 (Code 1 / All Cleared count too). It moves onto the schedule by itself when the last one gets Code 2 — the same rule that starts the committed delivery clock."),
+    h("table",{"data-testid":"pp-unsched",style:{borderCollapse:"collapse",width:"100%",background:"#fff",border:"1px solid "+PP_TH.line}},
+      h("thead",null,h("tr",null,["Contract · client","GAD","ITP","First advance","OA since","Value"].map((x,i)=>h("th",{key:i,style:{...th,textAlign:i===5?"right":"left"}},x)))),
+      h("tbody",null, D.unsched.map(u=>{ const st = (o)=> !o.need ? h("span",{style:{color:colors.muted}},"not needed") : o.at ? h("span",{style:{color:"#256b16",fontWeight:700}},"Code 2 ✓ "+fmtDMY(o.at)) : h("span",{style:{color:"#a3312a",fontWeight:700}},o.why);
+        return h("tr",{key:u.cn},h("td",{style:td},h("b",null,u.cn),h("br"),u.client),h("td",{style:td},st(u.c.gad)),h("td",{style:td},st(u.c.itp)),h("td",{style:td},u.adv),h("td",{style:td},u.since?fmtDMY(u.since):"—"),h("td",{style:num},u.value!=null?ppR(u.value):obsMoney(u.ccy,0))); }))));
+
+  const fyList = (()=>{ const s = new Set(["2023-04"]); (D.months||[]).forEach(m=>s.add(ppFyOf(m.month).start)); Object.keys(D.B.byMonth).forEach(m=>s.add(ppFyOf(m).start)); return Array.from(s).sort().reverse(); })();
+  const yearView = !Y ? h("div",{style:{padding:14,color:colors.muted}},"Working out the year…") : h("div",null,
+    h("div",{style:{display:"flex",gap:10,alignItems:"center",marginBottom:10,flexWrap:"wrap"}},
+      h("label",null,"Financial year ",h("select",{"data-testid":"pp-fy",value:Y.fy.start,onChange:e=>setFy(e.target.value),style:inputStyle}, fyList.map(s=>h("option",{key:s,value:s},"FY "+ppFyOf(s).label)))),
+      h("span",{style:{fontSize:12.5,color:colors.muted}},"Production: the Excel up to Oct 2026, then the month close · Sales: "+(Y.preBooks?"the Excel (before the books)":"the books (Manufacturing Sales)")+" · Opening WIP "+ppL(Y.open.v)+" ("+Y.open.src+")")),
+    h("table",{"data-testid":"pp-year",style:{borderCollapse:"collapse",width:"100%",maxWidth:900,background:"#fff",border:"1px solid "+PP_TH.line}},
+      h("thead",null,h("tr",null,["Month","Production","Sales","WIP & FG at month end",""].map((x,i)=>h("th",{key:i,style:{...th,textAlign:i>=1&&i<=3?"right":"left"}},x)))),
+      h("tbody",null, Y.rows.map(r=>h("tr",{key:r.m},
+        h("td",{style:td},ppMon(r.m)," ",r.src?h("span",{style:{fontSize:10.5,fontWeight:800,borderRadius:8,padding:"1px 6px",background:r.src==="app"?"#4caf50":"#eceef1",color:r.src==="app"?"#fff":"#44546f"}},r.status==="open"?"open":r.src):null),
+        h("td",{style:num},r.prod==null ? (r.status ? h("span",{style:{color:"#a3312a"}},"not recorded") : "—") : ppL(r.prod)),
+        h("td",{style:num},r.sales==null?"—":ppL(r.sales)),
+        h("td",{style:num},r.wip==null?"—":ppL(r.wip)),
+        h("td",{style:{...td,fontSize:12,color:colors.muted}},r.note, (r.status==="closed" && W && W.reopen) ? h("button",{style:{...btnSmall,marginLeft:6},onClick:()=>reopen(r.m)},"Reopen") : null)))),
+      h("tfoot",null,h("tr",{style:{background:PP_TH.gl,fontWeight:900}},h("td",{style:td},"FY "+Y.fy.label),h("td",{style:num},ppL(Y.rows.reduce((n,r)=>n+(r.prod||0),0))),h("td",{style:num},ppL(Y.rows.reduce((n,r)=>n+(r.sales||0),0))),h("td",{style:num},ppL((Y.rows.filter(r=>r.wip!=null).slice(-1)[0]||{}).wip)),h("td",{style:td})))),
+    h("div",{style:{marginTop:12,maxWidth:900}}, h(PpYearChart,{ rows:Y.rows })));
+
+  return h("div",{style:{padding:"14px 18px",maxWidth:1400}},
+    h("div",{style:{display:"flex",alignItems:"flex-end",gap:10,flexWrap:"wrap"}},
+      h("div",null,h("div",{style:{fontSize:23,fontWeight:900,color:PP_TH.g}},"📅 Production plan & WIP"),
+        h("div",{style:{color:colors.muted,fontSize:13,margin:"3px 0 10px"}},"The month's schedule, the orders waiting for Code 2, and the year's production, sales and WIP. Sales and the year's opening WIP come from the books; the Production Head closes each month and the WIP goes to Accounts straight away."))),
+    h("div",{style:{display:"flex",gap:4,borderBottom:"3px solid "+PP_TH.line,marginBottom:12}}, tabBtn("m","Monthly schedule",D.rows.length), tabBtn("u","Unscheduled — Code 2 awaited",D.unsched.length), tabBtn("y","Year view — production · sales · WIP")),
+    tab==="m" ? monthView : tab==="u" ? unView : yearView,
+    ask ? h("div",{style:{position:"fixed",inset:0,background:"rgba(0,0,0,.35)",zIndex:2000,display:"flex",alignItems:"center",justifyContent:"center"}},
+      h("div",{"data-testid":"pp-ask",style:{background:"#fff",borderRadius:10,padding:18,maxWidth:620,width:"92%",boxShadow:"0 10px 40px rgba(0,0,0,.3)"}},
+        ask.kind==="locked" ? [h("b",{key:1,style:{fontSize:16,color:"#a3312a"}},"🔒 Locked in Accounts"), h("div",{key:2,style:{margin:"10px 0",lineHeight:1.55}},ask.text),
+          h("div",{key:3,style:{display:"flex",gap:8,justifyContent:"flex-end"}}, W && W.unlock ? h("button",{style:btnPrimary,onClick:async()=>{ await unlockAcc(ask.m||M); setAsk(null); }},"Unlock "+ppMon(ask.m||M)+" in Accounts") : null, h("button",{style:btnSecondary,onClick:()=>setAsk(null)},"OK"))]
+        : [h("b",{key:1,style:{fontSize:16,color:"#a3312a"}},"These orders shipped more than they had made"),
+          h("div",{key:2,style:{margin:"10px 0",fontSize:13.5,lineHeight:1.5}},"Nothing ships unless it was made, so the production this month is probably short:",
+            h("ul",null, short.map(r=>h("li",{key:r.cn},h("b",null,r.cn)," "+r.client+": stock "+ppR(r.stock)+" + production "+ppR(prodOf(r))+" < shipped "+ppR(r.shipped)))),
+            "Raise the production on these lines, or close anyway if the books' sale value is above the order value (price or exchange-rate difference)."),
+          h("div",{key:3,style:{display:"flex",gap:8,justifyContent:"flex-end"}}, h("button",{style:btnSecondary,onClick:()=>{ setAsk(null); setFilt("short"); }},"Go back and correct"), h("button",{"data-testid":"pp-close-anyway",style:btnPrimary,onClick:()=>doClose(true)},"Close anyway"))])) : null);
+}
+function PpYearChart({ rows }){
+  const ref = useRef(null);
+  useEffect(()=>{ const c = ref.current; if(!c) return; const ctx = c.getContext("2d"); const Wd = c.width = c.clientWidth*2, Ht = c.height = 440; ctx.clearRect(0,0,Wd,Ht);
+    const vals = rows.flatMap(r=>[r.prod||0, r.sales||0, Math.max(0,r.wip||0)]); const mx = Math.max(1, ...vals); const pad = 70, bw = (Wd-pad-20)/rows.length;
+    ctx.font = "22px sans-serif"; ctx.fillStyle = "#5e6c84";
+    for(let i=0;i<=4;i++){ const y = Ht-50-(Ht-90)*i/4; ctx.fillText((mx*i/4/1e5).toFixed(0)+" L", 4, y+6); ctx.strokeStyle = "#eef1ee"; ctx.beginPath(); ctx.moveTo(pad,y); ctx.lineTo(Wd-10,y); ctx.stroke(); }
+    rows.forEach((r,i)=>{ const x = pad+i*bw; const hp = (r.prod||0)/mx*(Ht-90), hs = (r.sales||0)/mx*(Ht-90);
+      ctx.fillStyle = "#0f6e56"; ctx.fillRect(x+bw*0.12, Ht-50-hp, bw*0.33, hp); ctx.fillStyle = "#9bd18a"; ctx.fillRect(x+bw*0.5, Ht-50-hs, bw*0.33, hs);
+      ctx.fillStyle = "#5e6c84"; ctx.fillText(ppMon(r.m).slice(0,3), x+bw*0.2, Ht-20); });
+    ctx.strokeStyle = "#d4a017"; ctx.lineWidth = 4; ctx.beginPath(); let st = false;
+    rows.forEach((r,i)=>{ if(r.wip==null) return; const x = pad+i*bw+bw/2, y = Ht-50-Math.max(0,r.wip)/mx*(Ht-90); if(!st){ ctx.moveTo(x,y); st = true; } else ctx.lineTo(x,y); }); ctx.stroke();
+    ctx.fillStyle="#0f6e56"; ctx.fillRect(Wd-420,12,22,16); ctx.fillStyle="#172b4d"; ctx.fillText("Production",Wd-390,27); ctx.fillStyle="#9bd18a"; ctx.fillRect(Wd-260,12,22,16); ctx.fillStyle="#172b4d"; ctx.fillText("Sales",Wd-230,27); ctx.fillStyle="#d4a017"; ctx.fillRect(Wd-150,18,22,4); ctx.fillStyle="#172b4d"; ctx.fillText("WIP",Wd-120,27);
+  },[rows]);
+  return h("canvas",{ref,style:{width:"100%",height:220,background:"#fff",border:"1px solid "+PP_TH.line,borderRadius:8}});
+}
+
 function KeyOrdersScreen({ user }){
   const [D,setD] = useState(null); const [err,setErr] = useState(""); const [tab,setTab] = useState("hit"); const [win,setWin] = useState(7);
   const [can,setCan] = useState(false); const [open,setOpen] = useState(null); const [q,setQ] = useState(""); const [sel,setSel] = useState([]); const [msg,setMsg] = useState(""); const [busy,setBusy] = useState(false);
   const [f,setF] = useState({ dec:"", act:"", post:"", due:"" }); const [saved,setSaved] = useState(""); const [histAll,setHistAll] = useState(false);
+  const [exp,setExp] = useState({}); const [prod,setProd] = useState(null); const [lang,setLang] = useState("en-IN"); const [rec,setRec] = useState(false); const recRef = useRef(null); const [micMsg,setMicMsg] = useState("");
   const SA = user?.role==="super_admin";
   const load = async()=>{ setErr(""); try{ setD(await korLoad()); }catch(e){ setErr(e.message||String(e)); } };
-  useEffect(()=>{ load(); korCanReview(user).then(setCan); },[]);
+  useEffect(()=>{ load(); korCanReview(user).then(setCan); return ()=>{ try{ recRef.current && recRef.current.stop(); }catch(e){} }; },[]);
+  useEffect(()=>{ setProd(null); setExp({}); if(!open) return; let live = true; korProd(open).then(p=>{ if(live) setProd(p); }).catch(e=>{ if(live) setProd({ err:e.message||String(e) }); }); return ()=>{ live = false; }; },[open]);
   if(err) return h("div",{style:{padding:20,color:colors.danger}},"Could not load the key orders: "+err);
-  if(!D) return h("div",{style:{padding:20,color:colors.muted}},"Reading the open orders, delivery dates and reviews…");
+  if(!D) return h("div",{style:{padding:20,color:KOR_TH.gd,fontWeight:700}},"Reading the open orders, documents, RFIs, delivery dates and reviews…");
   const all = Array.from(D.rows.values());
   const L = { hit: all.filter(r=>r.onBoard && r.d && r.days!=null && r.days<=win), c32: all.filter(r=>r.onBoard && r.is32), pick: all.filter(r=>D.picks.has(r.cn)) };
   const shown = (L[tab]||[]).slice().sort((a,b)=>((a.days==null?9999:a.days)-(b.days==null?9999:b.days)) || a.cn.localeCompare(b.cn));
-  const light = (r)=> r.days==null ? "#9a978b" : r.days<0 ? "#c0392b" : r.days<=7 ? "#c77c0e" : "#1f8a5b";
+  const LC = { r:"#c0392b", a:"#c77c0e", g:"#1f8a5b" };
+  const light = (r)=> r.days==null ? "#9a978b" : r.days<0 ? LC.r : r.days<=7 ? LC.a : LC.g;
   const dtxt = (r)=> r.hold ? "on hold" : r.days==null ? "no delivery date" : r.days<0 ? (-r.days)+" day"+(r.days===-1?"":"s")+" late" : r.days===0 ? "due today" : r.days+" day"+(r.days===1?"":"s")+" left";
-  const pillS = (bg,fg)=>({ background:bg, color:fg, borderRadius:5, padding:"1px 7px", fontSize:11.5, whiteSpace:"nowrap" });
-  const th = (x)=> h("th",{key:x,style:{textAlign:"left",fontSize:11.5,color:colors.muted,background:"#f4f2ea",padding:"6px 8px",borderBottom:"1px solid "+colors.border}},x);
-  const td = (x,st)=> h("td",{style:{padding:"7px 8px",borderBottom:"1px solid "+colors.border,fontSize:12.5,verticalAlign:"top",...(st||{})}},x);
+  const pillS = (bg,fg)=>({ background:bg, color:fg, borderRadius:6, padding:"2px 8px", fontSize:12, fontWeight:700, whiteSpace:"nowrap" });
+  const dot = (c)=> h("span",{style:{display:"inline-block",width:11,height:11,borderRadius:6,background:c,marginRight:6,verticalAlign:-1}});
+  const th = (x)=> h("th",{key:x,style:{textAlign:"left",fontSize:12,color:"#fff",background:KOR_TH.gd,padding:"7px 8px",fontWeight:800}},x);
+  const td = (x,st)=> h("td",{style:{padding:"8px",borderBottom:"1px solid "+KOR_TH.line,fontSize:13,verticalAlign:"top",...(st||{})}},x);
   const addPicks = async()=>{ if(!SA){ setMsg("✗ Only a Super Admin ("+saNamesTxt()+") adds contracts to this list."); return; } if(!sel.length){ setMsg("Tick at least one contract first."); return; }
     setBusy(true); const r = await sb.from("key_order_pick_tbl").upsert(sel.map(cn=>({ contract_number:cn, added_by:user.username, added_at:new Date().toISOString() })),{ onConflict:"contract_number" }); setBusy(false);
     if(r.error){ setMsg("✗ "+(korMissing(r.error) ? "Run "+KOR_SQL+" first." : r.error.message)); return; } setMsg("✓ Added "+sel.length+"."); setSel([]); setQ(""); load(); };
   const removePick = async(cn)=>{ if(!SA){ setMsg("✗ Only a Super Admin ("+saNamesTxt()+") removes contracts from this list."); return; } if(!confirm("Take "+cn+" off the picked list? Its reviews stay in the history.")) return;
     const r = await sb.from("key_order_pick_tbl").delete().eq("contract_number",cn); if(r.error){ setMsg("✗ "+r.error.message); return; } setMsg("✓ "+cn+" taken off the list."); load(); };
-  const delReview = async(rv)=>{ if(!SA){ setMsg("✗ Only a Super Admin ("+saNamesTxt()+") deletes a review."); return; } if(!confirm("Delete this review of "+rv.contract_number+"? It stays in the history, marked removed.")) return;
+  const delReview = async(rv)=>{ if(!SA){ setMsg("✗ Only a Super Admin ("+saNamesTxt()+") removes a review."); return; } if(!confirm("Remove this review of "+rv.contract_number+"? It stays in the history, marked removed.")) return;
     const r = await sb.from("key_order_review_tbl").update({ removed_by:user.username, removed_at:new Date().toISOString() }).eq("id",rv.id); if(r.error){ setMsg("✗ "+r.error.message); return; } setMsg("✓ Review removed (kept in the history)."); load(); };
+  const micToggle = ()=>{ if(rec){ try{ recRef.current && recRef.current.stop(); }catch(e){} return; }
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if(!SR){ setMicMsg("✗ Speaking needs Chrome or Edge on this computer. Type the decision instead."); return; }
+    const r = new SR(); r.lang = lang; r.continuous = true; r.interimResults = false;
+    r.onresult = (e)=>{ let t = ""; for(let i=e.resultIndex;i<e.results.length;i++){ if(e.results[i].isFinal) t += e.results[i][0].transcript; } if(t.trim()) setF(p=>({ ...p, dec:(p.dec?p.dec.replace(/\s+$/,"")+" ":"")+t.trim() })); setSaved(""); };
+    r.onerror = (e)=>{ setMicMsg(e.error==="not-allowed" ? "✗ The browser blocked the microphone — click the 🔒 beside the address and allow the microphone." : e.error==="no-speech" ? "Nothing heard — press 🎤 and speak again." : "✗ Microphone: "+e.error); };
+    r.onend = ()=>{ setRec(false); recRef.current = null; };
+    try{ r.start(); recRef.current = r; setRec(true); setMicMsg("Listening… speak, then press ■ Stop. Check the words before saving."); }catch(e){ setMicMsg("✗ "+(e.message||e)); } };
   const saveReview = async(noAct)=>{ const r = D.rows.get(open); if(!r) return; if(!can){ setSaved("✗ Only Super Admins and department heads review key orders."); return; }
-    const dec = noAct ? "OK — no action" : f.dec.trim(); if(!dec){ setSaved("✗ Write the decision, or press OK — no action."); return; }
+    try{ recRef.current && recRef.current.stop(); }catch(e){}
+    const dec = noAct ? "OK — no action" : f.dec.trim(); if(!dec){ setSaved("✗ Write or speak the decision, or press OK — no action."); return; }
     if(!noAct && f.act.trim() && !f.post){ setSaved("✗ Pick the post that owns the action."); return; }
     setBusy(true); let card = null;
     if(!noAct && f.act.trim()) card = await korCardMake(f.post, r.cn, r.client, f.act.trim(), f.due||null, "From ★ Key orders review on "+fmtDMY(D.today)+" — decision: "+dec, user.username);
@@ -60485,77 +60938,117 @@ function KeyOrdersScreen({ user }){
     if(ins.error){ setSaved("✗ "+(korMissing(ins.error) ? "Run "+KOR_SQL+" first." : ins.error.message)); return; }
     setSaved("✓ Saved."+(card && card.id ? " Task card made for "+card.who+(card.fallback?" (no one holds "+postLabel(f.post)+" — sent to a Super Admin)":"")+"." : (card && !card.id ? " ✗ The task card was not made"+(card.err?": "+card.err:"")+"." : "")));
     try{ await logAudit("INSERT","key_order_review_tbl",r.cn,"Key order review: "+dec+(row.action?" · action: "+row.action+" → "+(row.owner_name||""):""),user.username,null,null); }catch(e){}
-    setF({ dec:"", act:"", post:"", due:"" }); load(); };
+    setF({ dec:"", act:"", post:"", due:"" }); setMicMsg(""); load(); };
   const pdf = ()=>{ try{ const { jsPDF } = window.jspdf; const doc = new jsPDF({ orientation:"landscape", unit:"mm", format:"a4" });
       doc.setFontSize(14); doc.text("Key orders review — "+({hit:"Delivery hit (within "+win+" days + past)",c32:"3.2 orders",pick:"Picked by Super Admin"})[tab], 12, 14); doc.setFontSize(9); doc.text("Printed "+fmtDMY(D.today)+" by "+(user.username||""), 12, 20);
-      doc.autoTable({ startY:24, head:[["Contract","Client","Value","Delivery","Stage","With","Last review"]], body: shown.map(r=>{ const lv = D.last.get(r.cn); return [r.cn, r.client, r.val!=null?obsMoney(r.ccy,r.val):"", (r.d?fmtDMY(r.d)+" · ":"")+dtxt(r), r.stage, r.with||"", lv ? fmtDMY(lv.reviewed_at)+": "+lv.decision+(lv.action?" · "+lv.action+" → "+(lv.owner_name||""):"") : "not reviewed yet"]; }),
-        theme:"grid", styles:{ fontSize:8, cellPadding:1.5 }, headStyles:{ fillColor:[244,242,234], textColor:[28,31,26] } });
+      doc.autoTable({ startY:24, head:[["Contract","Client","Value","Delivery","Stuck at","Stage · with","Last review"]], body: shown.map(r=>{ const lv = D.last.get(r.cn); return [r.cn, r.client, r.val!=null?obsMoney(r.ccy,r.val):"", (r.d?"Committed "+fmtDMY(r.d)+" · ":"")+dtxt(r)+(r.how?"\n"+r.how:"")+"\nBy PO "+(r.poD?fmtDMY(r.poD):"—")+(r.poClause?" ("+r.poClause+")":""), (r.ins&&r.ins.stuck)||"", r.stage+(r.with?" — "+r.with:""), lv ? fmtDMY(lv.reviewed_at)+": "+lv.decision+(lv.action?" · "+lv.action+" → "+(lv.owner_name||""):"") : "not reviewed yet"]; }),
+        theme:"grid", styles:{ fontSize:8, cellPadding:1.5 }, headStyles:{ fillColor:[15,110,86], textColor:[255,255,255] } });
       pdfShow(doc, "Key_orders_review_"+tab+"_"+D.today+".pdf"); }catch(e){ setMsg("✗ Could not make the PDF: "+(e.message||e)); } };
   const r0 = open ? D.rows.get(open) : null; const revOf = open ? D.reviews.filter(x=>String(x.contract_number)===open) : [];
   const hist = (histAll ? D.reviews : D.reviews.filter(x=>shown.some(r=>r.cn===String(x.contract_number)))).slice(0,200);
   const opts = D.open.filter(o=>!D.picks.has(o.cn) && (!q.trim() || (o.cn+" "+o.client).toLowerCase().includes(q.trim().toLowerCase()))).slice(0,80);
-  return h("div",{"data-testid":"key-orders",style:{padding:"14px 18px",display:"grid",gridTemplateColumns: r0 ? "minmax(0,1fr) 380px" : "minmax(0,1fr)",gap:14}},
+  const badge = (cn)=>{ const c = D.cnt.get(cn); if(!c) return h("span",{style:{fontSize:12,color:colors.muted}},"not reviewed yet");
+    return h("span",{"data-testid":"kor-badge",style:pillS(c.open?"#fff3d6":KOR_TH.gl, c.open?"#7a4d00":KOR_TH.g)},"🗂 "+c.n+" review"+(c.n===1?"":"s")+(c.open?" · "+c.open+" action"+(c.open===1?"":"s")+" open":"")); };
+  // ---- one insight card, with Show all
+  const secCard = (key, title, S, body)=>{ const hit = r0 && r0.ins.stuckKey===key; const ex = !!exp[key];
+    return h("div",{key,"data-testid":"kor-sec-"+key,style:{border:"1px solid "+(hit?"#e5a39a":KOR_TH.line),boxShadow:hit?"inset 4px 0 0 #c0392b":"none",borderRadius:8,padding:"8px 10px",background:KOR_TH.gx}},
+      h("div",{style:{display:"flex",alignItems:"center",gap:4,fontWeight:800,fontSize:13.5}}, dot(LC[S.s]), title, hit ? h("span",{style:{...pillS("#fdecea","#a3312a"),marginLeft:6}},"stuck here") : null, h("span",{style:{flex:1}}),
+        h("button",{onClick:()=>setExp(e=>({ ...e, [key]:!ex })),style:{...btnSmall,fontSize:11.5,fontWeight:700}}, ex?"Hide ▴":"Show all ▾")),
+      h("div",{style:{fontSize:12.5,color:"#3d4a42",marginTop:3,fontWeight:600}}, S.line),
+      ex ? h("div",{style:{marginTop:6,borderTop:"1px dashed "+KOR_TH.line,paddingTop:6,fontSize:12.5}}, body()) : null); };
+  const grp = (label, list, render, tone)=> list.length ? h("div",{style:{marginBottom:6}}, h("div",{style:{fontWeight:800,color:tone||KOR_TH.g,fontSize:12.5}}, label+" ("+list.length+")"), list.map((x,i)=>h("div",{key:i,style:{padding:"2px 0 2px 10px",fontWeight:500}}, render(x)))) : null;
+  const docBody = ()=>{ const X = r0.ins.doc.D; const one = (x)=> [h("b",{key:"n"},x.name), " · "+(x.status||"")+(x.days!=null?" · "+x.days+" day"+(x.days===1?"":"s"):"")+(x.who?" · "+x.who:"")];
+    return h("div",null, grp("To submit (with us)", X.pend, one, "#a3312a"), grp("Code 2 / 3 — with us to resubmit", X.c2, one, "#a3312a"), grp("With the client", X.client, one, "#7a4d00"), grp("Approved", X.ok, one), (X.pend.length+X.c2.length+X.client.length+X.ok.length)===0 ? h("div",{style:{color:colors.muted}},"No documents on the board for this order.") : null); };
+  const prodBody = ()=> !prod ? h("div",{style:{color:colors.muted}},"Reading the route cards…") : prod.err ? h("div",{style:{color:colors.danger}},prod.err) : !prod.length ? h("div",{style:{color:colors.muted}},"No route card yet. "+r0.stage) :
+    h("div",null, prod.map(c=>h("div",{key:c.sl,style:{marginBottom:8}}, h("div",{style:{fontWeight:800}},"Sl "+c.sl+" · "+c.item+" · "+c.qty+" No"+(c.qty===1?"":"s")+" — "+c.pct+"%"),
+      h("div",{style:{height:7,background:"#dfe9e3",borderRadius:4,margin:"3px 0"}}, h("div",{style:{height:7,width:c.pct+"%",background:KOR_TH.gd,borderRadius:4}})),
+      h("div",{style:{fontSize:12,color:colors.muted}},"Now at: ",h("b",{style:{color:colors.text}},c.now)),
+      c.per.map((st,i)=>h("div",{key:i,style:{fontSize:12,paddingLeft:10,color:st.done>=st.qty?KOR_TH.g:st.done?"#7a4d00":colors.muted,fontWeight:st.done&&st.done<st.qty?700:500}}, (st.done>=st.qty?"✓ ":st.done?"◐ ":"○ ")+st.name+" — "+st.done+"/"+st.qty)))));
+  const rfiBody = ()=>{ const R = r0.ins.rfi.R; if(!R.length) return h("div",{style:{color:colors.muted}},"No RFIs on the route card yet.");
+    return h("div",null, R.map((x,i)=>h("div",{key:i,style:{padding:"2px 0",color:x.late?"#a3312a":x.open?colors.text:KOR_TH.g,fontWeight:x.late?800:500}}, (x.open?(x.late?"⚠ ":"○ "):"✓ ")+"RFI "+(x.sl||"")+" · "+x.act+" · "+x.status+(x.date?" · planned "+fmtDMY(x.date):" · no date yet")))); };
+  const accBody = ()=>{ const A = r0.ins.acc; return h("div",null,
+      h("div",null,"Advance: ",h("b",null, r0.advRec>0 ? obsMoney(r0.advCcy||r0.ccy, r0.advRec)+" received" : "none recorded")),
+      h("div",null,"Stage: ",h("b",null, KOR_ACC_STAGES.includes(r0.sKey) ? r0.stage : "not with Accounts now")),
+      A.L.length ? grp("Despatched, payment awaited", A.L, x=>[h("b",{key:"l"},x.lot||""), " · "+obsMoney(x.ccy,x.val)+(x.due?" · due "+fmtDMY(x.due)+(x.due<D.today?" (overdue)":""):"")], "#7a4d00") : h("div",{style:{color:colors.muted}},"No despatched lot waiting for payment.")); };
+  return h("div",{"data-testid":"key-orders",style:{padding:"14px 18px",display:"grid",gridTemplateColumns: r0 ? "minmax(0,1fr) 460px" : "minmax(0,1fr)",gap:14,background:"#f3f9f5",minHeight:"100%",fontWeight:600}},
     h("div",null,
-      h("div",{style:{display:"flex",gap:10,alignItems:"center",flexWrap:"wrap"}}, h("span",{style:{fontSize:18,fontWeight:700}},"★ Key orders review"), h("span",{style:{flex:1}}),
-        h("button",{onClick:()=>exportRowsToExcel([{label:"Contract",get:r=>r.cn},{label:"Client",get:r=>r.client},{label:"Value",get:r=>r.val!=null?obsMoney(r.ccy,r.val):""},{label:"Delivery",get:r=>r.d?fmtDMY(r.d):""},{label:"Days",get:r=>r.days==null?"":r.days},{label:"Stage",get:r=>r.stage},{label:"With",get:r=>r.with||""},{label:"Last review",get:r=>{ const lv = D.last.get(r.cn); return lv ? fmtDMY(lv.reviewed_at)+": "+lv.decision : ""; }}], shown, "Key orders", "Key_orders_"+tab+"_"+D.today),style:btnSmall},"Excel"),
-        h("button",{onClick:pdf,style:btnSmall},"PDF"), h("button",{onClick:()=>{ setD(null); load(); },style:btnSmall},"Refresh")),
-      h("div",{style:{fontSize:12,color:colors.muted,margin:"4px 0 10px"}},"The orders that need your eye. Press Review on a row to record the decision; an action becomes a task card on the owner post's board and My Day."+(can?"":" View only — Super Admins and department heads review.")),
+      h("div",{style:{display:"flex",gap:10,alignItems:"center",flexWrap:"wrap"}}, h("span",{style:{fontSize:20,fontWeight:900,color:KOR_TH.g}},"★ Key orders review"), h("span",{style:{flex:1}}),
+        h("button",{onClick:()=>exportRowsToExcel([{label:"Contract",get:r=>r.cn},{label:"Client",get:r=>r.client},{label:"Value",get:r=>r.val!=null?obsMoney(r.ccy,r.val):""},{label:"Committed delivery",get:r=>r.d?fmtDMY(r.d):""},{label:"How worked out",get:r=>r.how||""},{label:"Delivery by PO",get:r=>r.poD?fmtDMY(r.poD):""},{label:"PO clause",get:r=>r.poClause||""},{label:"Days",get:r=>r.days==null?"":r.days},{label:"Stuck at",get:r=>(r.ins&&r.ins.stuck)||""},{label:"Stage",get:r=>r.stage},{label:"With",get:r=>r.with||""},{label:"Last review",get:r=>{ const lv = D.last.get(r.cn); return lv ? fmtDMY(lv.reviewed_at)+": "+lv.decision : ""; }}], shown, "Key orders", "Key_orders_"+tab+"_"+D.today),style:{...btnSmall,fontWeight:700}},"Excel"),
+        h("button",{onClick:pdf,style:{...btnSmall,fontWeight:700}},"PDF"), h("button",{onClick:()=>{ setD(null); load(); },style:{...btnSmall,fontWeight:700}},"Refresh")),
+      h("div",{style:{fontSize:12.5,color:"#3d4a42",margin:"4px 0 10px",fontWeight:500}},"The orders that need your eye. Press a row's Review to see where it is stuck and record the decision; an action becomes a task card on the owner post's board and My Day."+(can?"":" View only — Super Admins and department heads review.")),
       D.missing ? h("div",{style:{background:"#fdecea",color:"#a3312a",borderRadius:6,padding:"8px 10px",fontSize:12.5,marginBottom:8}},"Key orders review is not switched on yet — ask a Super Admin to run "+KOR_SQL+".") : null,
-      h("div",{style:{display:"flex",gap:4,flexWrap:"wrap",borderBottom:"2px solid "+colors.border,marginBottom:10}},
-        [["hit","Delivery hit"],["c32","3.2 orders"],["pick","Picked by Super Admin"]].map(([k,l])=>h("button",{key:k,"data-testid":"kor-tab-"+k,onClick:()=>{ setTab(k); setOpen(null); },style:{border:"none",background:"none",padding:"9px 14px",marginBottom:-2,borderBottom:"3px solid "+(tab===k?"#0f6e56":"transparent"),fontWeight:600,cursor:"pointer",color:tab===k?colors.text:colors.muted}},
-          l, h("span",{style:{marginLeft:6,background:tab===k?"#0f6e56":"#e6e3d8",color:tab===k?"#fff":colors.muted,borderRadius:9,padding:"1px 7px",fontSize:11.5}}, L[k].length)))),
-      tab==="hit" ? h("div",{style:{display:"flex",gap:6,alignItems:"center",flexWrap:"wrap",marginBottom:10,fontSize:12.5,color:colors.muted}}, "Delivery date passed, or due within",
-        [7,30,60].map(n=>h("button",{key:n,"data-testid":"kor-win-"+n,onClick:()=>setWin(n),style:{...btnSmall,background:win===n?"#1c1f1a":"#fff",color:win===n?"#fff":colors.text}},n+" days"))) : null,
-      tab==="c32" ? h("div",{style:{fontSize:12.5,color:colors.muted,marginBottom:10}},"Every open order with EN 10204 3.2 certificates.") : null,
-      tab==="pick" ? h("div",{style:{background:"#fff",border:"1px solid "+colors.border,borderRadius:8,padding:10,marginBottom:10}},
-        h("div",{style:{fontSize:12.5,marginBottom:6}}, h("b",null,"Add contracts to watch"), " — "+(SA?"tick several, then Add selected. They stay until a Super Admin removes them.":"only a Super Admin adds contracts here.")),
+      h("div",{style:{display:"flex",gap:4,flexWrap:"wrap",borderBottom:"3px solid "+KOR_TH.line,marginBottom:10}},
+        [["hit","Delivery hit"],["c32","3.2 orders"],["pick","Picked by Super Admin"]].map(([k,l])=>h("button",{key:k,"data-testid":"kor-tab-"+k,onClick:()=>{ setTab(k); setOpen(null); },style:{border:"none",background:tab===k?KOR_TH.gd:"transparent",color:tab===k?"#fff":KOR_TH.g,borderRadius:"8px 8px 0 0",padding:"9px 14px",fontWeight:800,fontSize:13.5,cursor:"pointer"}},
+          l, h("span",{style:{marginLeft:6,background:tab===k?"#fff":KOR_TH.gl,color:KOR_TH.g,borderRadius:9,padding:"1px 7px",fontSize:11.5,fontWeight:800}}, L[k].length)))),
+      tab==="hit" ? h("div",{style:{display:"flex",gap:6,alignItems:"center",flexWrap:"wrap",marginBottom:10,fontSize:13,color:KOR_TH.g}}, "Delivery date passed, or due within",
+        [7,30,60].map(n=>h("button",{key:n,"data-testid":"kor-win-"+n,onClick:()=>setWin(n),style:{...btnSmall,fontWeight:800,background:win===n?KOR_TH.gd:"#fff",color:win===n?"#fff":KOR_TH.g,borderColor:KOR_TH.line}},n+" days"))) : null,
+      tab==="c32" ? h("div",{style:{fontSize:13,color:KOR_TH.g,marginBottom:10}},"Every open order with EN 10204 3.2 certificates.") : null,
+      tab==="pick" ? h("div",{style:{background:"#fff",border:"1px solid "+KOR_TH.line,borderRadius:8,padding:10,marginBottom:10}},
+        h("div",{style:{fontSize:13,marginBottom:6}}, h("b",{style:{color:KOR_TH.g}},"Add contracts to watch"), " — "+(SA?"tick several, then Add selected. They stay until a Super Admin removes them.":"only a Super Admin adds contracts here.")),
         SA ? h("div",null,
           h("input",{value:q,onChange:e=>setQ(e.target.value),placeholder:"Type contract no. or customer…","data-testid":"kor-q",style:{...inputStyle,width:"100%",padding:"7px 9px"}}),
-          h("div",{style:{maxHeight:200,overflow:"auto",border:"1px solid "+colors.border,borderRadius:6,marginTop:6}},
-            opts.length ? opts.map(o=>h("label",{key:o.cn,style:{display:"flex",gap:8,padding:"5px 8px",borderBottom:"1px solid "+colors.border,fontSize:12.5,cursor:"pointer"}},
+          h("div",{style:{maxHeight:200,overflow:"auto",border:"1px solid "+KOR_TH.line,borderRadius:6,marginTop:6}},
+            opts.length ? opts.map(o=>h("label",{key:o.cn,style:{display:"flex",gap:8,padding:"5px 8px",borderBottom:"1px solid "+KOR_TH.line,fontSize:13,cursor:"pointer"}},
               h("input",{type:"checkbox",checked:sel.includes(o.cn),onChange:e=>setSel(s=>e.target.checked?[...s,o.cn]:s.filter(x=>x!==o.cn))}), h("b",null,o.cn), o.client)) : h("div",{style:{padding:8,fontSize:12,color:colors.muted}},"No open contract matches.")),
-          h("div",{style:{display:"flex",gap:8,alignItems:"center",marginTop:8}}, h("button",{"data-testid":"kor-add",disabled:busy||!sel.length,onClick:addPicks,style:btnPrimary}, sel.length?"Add selected ("+sel.length+")":"Add selected"))) : null) : null,
-      msg ? h("div",{style:{fontSize:12.5,margin:"0 0 8px",color:/✗/.test(msg)?colors.danger:"#0f6a4c"}},msg) : null,
-      shown.length ? h("table",{style:{borderCollapse:"collapse",width:"100%",background:"#fff",border:"1px solid "+colors.border}},
-        h("thead",null,h("tr",null,["Contract","Delivery","Stage · with","Last review",""].map(th))),
-        h("tbody",null, shown.map(r=>{ const lv = D.last.get(r.cn); return h("tr",{key:r.cn,"data-testid":"kor-row",style:{background:open===r.cn?"#f2faf7":"transparent"}},
-          td(h("div",null, h("b",null,r.cn), r.is32 ? h("span",{style:{...pillS("#eef3fb","#1d4f91"),marginLeft:6}},"3.2") : null, h("div",{style:{fontSize:11.5,color:colors.muted}},r.client), r.val!=null ? h("div",{style:{fontSize:11.5,color:colors.muted}},obsMoney(r.ccy,r.val)+(r.approx?" ≈":"")) : null)),
-          td(h("div",null, h("div",{style:{whiteSpace:"nowrap"}}, h("span",{style:{display:"inline-block",width:10,height:10,borderRadius:5,background:light(r),marginRight:6}}), h("b",null,dtxt(r))), r.d ? h("div",{style:{fontSize:11.5,color:colors.muted}},fmtDMY(r.d)+(r.state && r.state!=="FIRM"?" ("+String(r.state).toLowerCase()+")":"")) : null)),
-          td(h("div",null, r.stage, r.with ? h("div",{style:{fontSize:11.5,color:colors.muted}},"with "+r.with) : null)),
-          td(lv ? h("div",null, h("span",{style:pillS("#e6f4ee","#0b5a40")},fmtDMY(lv.reviewed_at)), h("div",{style:{fontSize:11.5,color:colors.muted,marginTop:2}},lv.decision+(lv.action?" · "+lv.action+" → "+(lv.owner_name||""):""))) : h("span",{style:{fontSize:11.5,color:colors.muted}},"not reviewed yet")),
-          td(h("div",{style:{display:"flex",gap:6,flexWrap:"wrap"}}, h("button",{"data-testid":"kor-review",onClick:()=>{ setOpen(r.cn); setSaved(""); setF({ dec:"", act:"", post:"", due:"" }); },style:{...btnSmall,background:"#1c1f1a",color:"#fff"}},"Review"),
-            tab==="pick" && SA ? h("button",{onClick:()=>removePick(r.cn),style:{...btnSmall,color:colors.danger}},"Remove") : null))); }))) :
-        h("div",{style:{padding:14,color:colors.muted,background:"#fff",border:"1px solid "+colors.border,borderRadius:8}}, tab==="pick" ? "No contracts picked yet." : tab==="hit" ? "No open order is late or due within "+win+" days." : "No open 3.2 order."),
-      h("div",{style:{display:"flex",alignItems:"center",gap:10,margin:"18px 0 6px"}}, h("span",{style:{fontSize:15,fontWeight:700}},"Review history"),
-        h("label",{style:{fontSize:12}}, h("input",{type:"checkbox",checked:histAll,onChange:e=>setHistAll(e.target.checked)})," all orders (not just this list)")),
-      h("div",{style:{fontSize:12,color:colors.muted,marginBottom:6}},"Every review is kept, even after a Super Admin removes it."),
-      hist.length ? h("table",{style:{borderCollapse:"collapse",width:"100%",background:"#fff",border:"1px solid "+colors.border}},
+          h("div",{style:{display:"flex",gap:8,alignItems:"center",marginTop:8}}, h("button",{"data-testid":"kor-add",disabled:busy||!sel.length,onClick:addPicks,style:{...btnPrimary,background:KOR_TH.gd,borderColor:KOR_TH.gd}}, sel.length?"Add selected ("+sel.length+")":"Add selected"))) : null) : null,
+      msg ? h("div",{style:{fontSize:13,margin:"0 0 8px",color:/✗/.test(msg)?colors.danger:KOR_TH.g}},msg) : null,
+      shown.length ? h("table",{style:{borderCollapse:"collapse",width:"100%",background:"#fff",border:"1px solid "+KOR_TH.line}},
+        h("thead",null,h("tr",null,["Contract","Delivery","Stuck at","Stage · with","Reviews",""].map(th))),
+        h("tbody",null, shown.map(r=>{ const lv = D.last.get(r.cn); const red = r.ins && r.ins.stuckKey; return h("tr",{key:r.cn,"data-testid":"kor-row",style:{background:open===r.cn?KOR_TH.gl:"transparent"}},
+          td(h("div",null, h("b",{style:{fontWeight:900}},r.cn), r.is32 ? h("span",{style:{...pillS("#eef3fb","#1d4f91"),marginLeft:6}},"3.2") : null, h("div",{style:{fontSize:12,color:"#3d4a42"}},r.client), r.val!=null ? h("div",{style:{fontSize:12,color:colors.muted}},obsMoney(r.ccy,r.val)+(r.approx?" ≈":"")) : null)),
+          td(h("div",null, h("div",{style:{whiteSpace:"nowrap"}}, dot(light(r)), h("b",{style:{fontWeight:800}},dtxt(r))), r.d ? h("div",{style:{fontSize:12.5,marginTop:2}}, h("span",{style:{color:colors.muted}},"Committed "), h("b",{style:{fontWeight:800,color:KOR_TH.g}},fmtDMY(r.d)), r.state && r.state!=="FIRM"?" ("+String(r.state).toLowerCase()+")":"") : null,
+            r.how ? h("div",{"data-testid":"kor-how",title:"How the committed date was worked out",style:{display:"inline-block",marginTop:3,fontSize:11,lineHeight:1.35,background:KOR_TH.gl,color:KOR_TH.g,border:"1px solid "+KOR_TH.line,borderRadius:10,padding:"2px 8px",maxWidth:300,fontWeight:600}},r.how) : null,
+            (r.poD || r.poClause) ? h("div",{style:{fontSize:12,marginTop:5,color:colors.muted}},"By PO ", h("b",{style:{color:"#172b4d"}}, r.poD ? fmtDMY(r.poD) : "—")) : null,
+            r.poClause ? h("div",{"data-testid":"kor-clause",title:"The delivery clause on the order",style:{display:"inline-block",marginTop:2,fontSize:11,lineHeight:1.35,background:"#f4f5f7",color:"#44546f",border:"1px solid #dfe1e6",borderRadius:10,padding:"2px 8px",maxWidth:300}},r.poClause) : null)),
+          td(h("span",{"data-testid":"kor-stuck",style:pillS(red?"#fdecea":KOR_TH.gl, red?"#a3312a":KOR_TH.g)}, (r.ins&&r.ins.stuck)||"")),
+          td(h("div",null, r.stage, r.with ? h("div",{style:{fontSize:12,color:colors.muted}},"with "+r.with) : null)),
+          td(h("div",null, badge(r.cn), lv ? h("div",{style:{fontSize:12,color:colors.muted,marginTop:3}},"last "+fmtDMY(lv.reviewed_at)+": "+lv.decision) : null)),
+          td(h("div",{style:{display:"flex",gap:6,flexWrap:"wrap"}}, h("button",{"data-testid":"kor-review",onClick:()=>{ setOpen(r.cn); setSaved(""); setMicMsg(""); setF({ dec:"", act:"", post:"", due:"" }); },style:{...btnSmall,background:KOR_TH.gd,color:"#fff",borderColor:KOR_TH.gd,fontWeight:800}},"Review"),
+            tab==="pick" && SA ? h("button",{onClick:()=>removePick(r.cn),style:{...btnSmall,color:colors.danger,fontWeight:700}},"Remove") : null))); }))) :
+        h("div",{style:{padding:14,color:colors.muted,background:"#fff",border:"1px solid "+KOR_TH.line,borderRadius:8}}, tab==="pick" ? "No contracts picked yet." : tab==="hit" ? "No open order is late or due within "+win+" days." : "No open 3.2 order."),
+      h("div",{style:{display:"flex",alignItems:"center",gap:10,margin:"18px 0 6px"}}, h("span",{style:{fontSize:16,fontWeight:900,color:KOR_TH.g}},"Review history"),
+        h("label",{style:{fontSize:12.5}}, h("input",{type:"checkbox",checked:histAll,onChange:e=>setHistAll(e.target.checked)})," all orders (not just this list)")),
+      h("div",{style:{fontSize:12.5,color:colors.muted,marginBottom:6,fontWeight:500}},"Every review is kept, even after a Super Admin removes it."),
+      hist.length ? h("table",{style:{borderCollapse:"collapse",width:"100%",background:"#fff",border:"1px solid "+KOR_TH.line}},
         h("thead",null,h("tr",null,["Date","Contract","Decision","Action · owner · due","By",""].map(th))),
         h("tbody",null, hist.map(x=>h("tr",{key:x.id,style:{opacity:x.removed_at?0.55:1}},
           td(fmtDMY(x.reviewed_at),{whiteSpace:"nowrap"}), td(h("b",null,String(x.contract_number))), td(x.decision),
-          td(x.action ? x.action+" → "+(x.owner_name||postLabel(x.owner_post)||"")+(x.due_date?" · by "+fmtDMY(x.due_date):"") : "—"), td(x.reviewed_by||""),
-          td(x.removed_at ? h("span",{style:{fontSize:11.5,color:colors.muted}},"removed by "+(x.removed_by||"")+" on "+fmtDMY(x.removed_at)) : (SA ? h("button",{"data-testid":"kor-unrev",onClick:()=>delReview(x),style:{...btnSmall,color:colors.danger}},"Remove review") : null)))))) :
-        h("div",{style:{fontSize:12,color:colors.muted}},"No reviews yet.")),
-    r0 ? h("div",{"data-testid":"kor-panel",style:{background:"#fff",border:"1px solid "+colors.border,borderRadius:10,padding:14,alignSelf:"start",position:"sticky",top:10}},
-      h("div",{style:{display:"flex",alignItems:"center"}}, h("span",{style:{fontSize:16,fontWeight:700,flex:1}},"Review "+r0.cn), h("button",{onClick:()=>setOpen(null),style:btnSmall},"Close")),
-      h("div",{style:{fontSize:12,color:colors.muted,margin:"4px 0"}}, r0.client+" · "+dtxt(r0)), h("div",{style:{fontSize:12,color:colors.muted,marginBottom:8}}, r0.stage+(r0.with?" — with "+r0.with:"")),
-      !can ? h("div",{style:{fontSize:12.5,color:"#1d4f91",background:"#eef3fb",borderRadius:6,padding:"7px 9px"}},"View only — Super Admins and department heads record reviews.") : h("div",null,
-        h("div",{style:{fontSize:12,color:colors.muted,marginTop:6}},"Decision ",h("span",{style:{color:colors.danger}},"*")),
-        h("textarea",{"data-testid":"kor-dec",value:f.dec,onChange:e=>{ setF({...f,dec:e.target.value}); setSaved(""); },rows:3,style:{...inputStyle,width:"100%",padding:"7px 9px",fontFamily:"inherit"}}),
-        h("div",{style:{fontSize:12,color:colors.muted,marginTop:8}},"Action — optional, becomes a task card"),
+          td(x.action ? h("span",null, x.action+" → "+(x.owner_name||postLabel(x.owner_post)||"")+(x.due_date?" · by "+fmtDMY(x.due_date):""), " ", h("span",{style:pillS(x._open?"#fff3d6":KOR_TH.gl, x._open?"#7a4d00":KOR_TH.g)}, x._open?"open":"done")) : "—"), td(x.reviewed_by||""),
+          td(x.removed_at ? h("span",{style:{fontSize:12,color:colors.muted}},"removed by "+(x.removed_by||"")+" on "+fmtDMY(x.removed_at)) : (SA ? h("button",{"data-testid":"kor-unrev",onClick:()=>delReview(x),style:{...btnSmall,color:colors.danger,fontWeight:700}},"Remove review") : null)))))) :
+        h("div",{style:{fontSize:12.5,color:colors.muted}},"No reviews yet.")),
+    r0 ? h("div",{"data-testid":"kor-panel",style:{background:"#fff",border:"2px solid "+KOR_TH.line,borderRadius:12,padding:14,alignSelf:"start",position:"sticky",top:10,maxHeight:"calc(100vh / var(--uiz,1) - 30px)",overflow:"auto"}},
+      h("div",{style:{display:"flex",alignItems:"center"}}, h("span",{style:{fontSize:18,fontWeight:900,flex:1,color:KOR_TH.g}},"Review "+r0.cn), h("button",{onClick:()=>{ try{ recRef.current && recRef.current.stop(); }catch(e){} setOpen(null); },style:{...btnSmall,fontWeight:700}},"Close")),
+      h("div",{style:{fontSize:12.5,color:"#3d4a42",margin:"3px 0"}}, r0.client+" · ", dot(light(r0)), dtxt(r0)),
+      h("div",{"data-testid":"kor-verdict",style:{margin:"10px 0",borderLeft:"5px solid "+(r0.ins.stuckKey?"#c0392b":KOR_TH.gd),background:r0.ins.stuckKey?"#fdf3f1":KOR_TH.gl,padding:"9px 11px",borderRadius:"0 8px 8px 0"}},
+        h("div",{style:{fontSize:12,color:colors.muted}},"💡 Where it is stuck"), h("div",{style:{fontSize:15,fontWeight:900}}, r0.ins.stuck), h("div",{style:{fontSize:12,color:colors.muted,fontWeight:500}}, r0.stage+(r0.with?" — with "+r0.with:""))),
+      h("div",{style:{display:"grid",gap:8}},
+        secCard("doc","📄 Documents", r0.ins.doc, docBody),
+        secCard("prod","🏭 Production", { ...r0.ins.prod, line: prod && !prod.err && prod.length ? prod.map(c=>"Sl "+c.sl+" "+c.pct+"% · now: "+c.now).join("  ·  ") : r0.ins.prod.line }, prodBody),
+        secCard("rfi","🔍 RFIs", r0.ins.rfi, rfiBody),
+        secCard("acc","💰 Accounts", r0.ins.acc, accBody)),
+      h("div",{style:{fontSize:13,fontWeight:900,color:KOR_TH.g,margin:"14px 0 4px"}},"🗂 Earlier reviews"+(revOf.length?" ("+revOf.length+")":"")),
+      revOf.length ? h("div",{style:{borderLeft:"3px solid "+KOR_TH.line,marginLeft:4,paddingLeft:10}}, revOf.slice(0,10).map(x=>h("div",{key:x.id,style:{fontSize:12.5,padding:"3px 0",opacity:x.removed_at?0.55:1}},
+          h("b",null,fmtDMY(x.reviewed_at)), " — "+x.decision+(x.removed_at?" (removed)":""),
+          x.action ? h("div",{style:{fontSize:12,color:colors.muted,fontWeight:500}}, x.action+" → "+(x.owner_name||"")+(x.due_date?" · by "+fmtDMY(x.due_date):"")+" ", h("span",{style:pillS(x._open?"#fff3d6":KOR_TH.gl, x._open?"#7a4d00":KOR_TH.g)}, x._open?"action open":"done")) : null))) : h("div",{style:{fontSize:12.5,color:colors.muted}},"First review of this order."),
+      !can ? h("div",{style:{fontSize:12.5,color:"#1d4f91",background:"#eef3fb",borderRadius:6,padding:"7px 9px",marginTop:10}},"View only — Super Admins and department heads record reviews.") : h("div",null,
+        h("div",{style:{fontSize:12.5,color:colors.muted,marginTop:12}},"Decision ",h("span",{style:{color:colors.danger}},"*")),
+        h("textarea",{"data-testid":"kor-dec",value:f.dec,onChange:e=>{ setF({...f,dec:e.target.value}); setSaved(""); },rows:3,placeholder:"Type, or press 🎤 Speak",style:{...inputStyle,width:"100%",padding:"7px 9px",fontFamily:"inherit",fontWeight:600}}),
+        h("div",{style:{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap",marginTop:6}},
+          h("button",{"data-testid":"kor-mic",onClick:micToggle,style:{...btnSmall,fontWeight:800,background:rec?"#c0392b":"#fff",color:rec?"#fff":KOR_TH.g,borderColor:rec?"#c0392b":KOR_TH.line}}, rec?"■ Stop":"🎤 Speak"),
+          h("select",{value:lang,disabled:rec,onChange:e=>setLang(e.target.value),style:{...inputStyle,padding:"5px 8px",width:"auto"}}, h("option",{value:"en-IN"},"English"), h("option",{value:"ta-IN"},"தமிழ்")),
+          h("span",{style:{fontSize:12,color:/✗/.test(micMsg)?colors.danger:colors.muted,fontWeight:500,flex:1,minWidth:160}}, micMsg || "Press, speak, press Stop. The words appear in the box — correct them before saving.")),
+        h("div",{style:{fontSize:12.5,color:colors.muted,marginTop:10}},"Action — optional, becomes a task card"),
         h("input",{"data-testid":"kor-act",value:f.act,onChange:e=>{ setF({...f,act:e.target.value}); setSaved(""); },style:{...inputStyle,width:"100%",padding:"7px 9px"}}),
         f.act.trim() ? h("div",null,
-          h("div",{style:{fontSize:12,color:colors.muted,marginTop:8}},"Owner (post) ",h("span",{style:{color:colors.danger}},"*")),
+          h("div",{style:{fontSize:12.5,color:colors.muted,marginTop:8}},"Owner (post) ",h("span",{style:{color:colors.danger}},"*")),
           h("select",{"data-testid":"kor-post",value:f.post,onChange:e=>{ setF({...f,post:e.target.value}); setSaved(""); },style:{...inputStyle,width:"100%",padding:"7px 9px"}},
             h("option",{value:""},"— pick the post —"), D.posts.map(p=>h("option",{key:p.post_key,value:p.post_key}, p.label+((postHolders(p.post_key)||[]).length?" — "+postHolders(p.post_key).join(", "):" — nobody holds it")))),
-          h("div",{style:{fontSize:12,color:colors.muted,marginTop:8}},"Due date"),
+          h("div",{style:{fontSize:12.5,color:colors.muted,marginTop:8}},"Due date"),
           h("input",{type:"date",value:f.due,onChange:e=>{ setF({...f,due:e.target.value}); setSaved(""); },style:{...inputStyle,width:"100%",padding:"7px 9px"}})) : null,
         h("div",{style:{display:"flex",gap:8,flexWrap:"wrap",marginTop:12}},
-          h("button",{"data-testid":"kor-save",disabled:busy||!!/^✓/.test(saved),onClick:()=>saveReview(false),style:btnPrimary},busy?"Saving…":/^✓/.test(saved)?"✓ Saved":"Save review"),
-          h("button",{disabled:busy||!!/^✓/.test(saved),onClick:()=>saveReview(true),style:btnSecondary},"OK — no action")),
-        saved ? h("div",{style:{fontSize:12.5,marginTop:8,color:/✗/.test(saved)?colors.danger:"#0f6a4c"}},saved) : null),
-      revOf.length ? h("div",{style:{marginTop:14}}, h("div",{style:{fontSize:12,fontWeight:700,marginBottom:4}},"Earlier reviews of "+r0.cn),
-        revOf.slice(0,8).map(x=>h("div",{key:x.id,style:{fontSize:12,color:colors.muted,padding:"3px 0",opacity:x.removed_at?0.55:1}}, fmtDMY(x.reviewed_at)+" · "+x.decision+(x.action?" · "+x.action+" → "+(x.owner_name||""):"")+(x.removed_at?" (removed)":"")))) : null) : null);
+          h("button",{"data-testid":"kor-save",disabled:busy||!!/^✓/.test(saved),onClick:()=>saveReview(false),style:{...btnPrimary,background:KOR_TH.gd,borderColor:KOR_TH.gd,fontWeight:800}},busy?"Saving…":/^✓/.test(saved)?"✓ Saved":"Save review"),
+          h("button",{disabled:busy||!!/^✓/.test(saved),onClick:()=>saveReview(true),style:{...btnSecondary,fontWeight:700}},"OK — no action")),
+        saved ? h("div",{style:{fontSize:13,marginTop:8,color:/✗/.test(saved)?colors.danger:KOR_TH.g}},saved) : null)) : null);
 }
 
 // ===== 2026-12-08T04:00:00Z: screenshots pasted straight into Report an issue (Ctrl+V / pick a file).
@@ -64748,7 +65241,7 @@ function App() {
     tab==="my_orders_flow"?h(MyOrdersFlow,{user:uTab}):   // 2026-11-18T03:00:00Z
     tab==="order_flow"?h(OrderFlowScreen,{user:uTab,dept:""}):
     tab==="os_gateways"?h(OrderStatusBoard,{key:"osgw",user:uTab,sessionCompany,startView:"gw"}):   // 2026-11-21T09:00:00Z
-    tab==="stage_audit"?h(StageAuditScreen,{user:uTab}): tab==="os_by_stage"?h(OrdersByStageScreen,{user:uTab}): tab==="key_orders"?h(KeyOrdersScreen,{user:uTab}): CHASE_TAB_KIND[tab]?h(ChaseLettersListScreen,{key:tab,user:uTab,kind:CHASE_TAB_KIND[tab],onGoToTab:setTab}):   // 2026-11-23T12:00:00Z
+    tab==="stage_audit"?h(StageAuditScreen,{user:uTab}): tab==="os_by_stage"?h(OrdersByStageScreen,{user:uTab}): tab==="key_orders"?h(KeyOrdersScreen,{user:uTab}): tab==="prod_plan"?h(ProductionPlanScreen,{user:uTab}): CHASE_TAB_KIND[tab]?h(ChaseLettersListScreen,{key:tab,user:uTab,kind:CHASE_TAB_KIND[tab],onGoToTab:setTab}):   // 2026-11-23T12:00:00Z
     tab==="os_gateways_acc"?h(OrderStatusBoard,{key:"osgwacc",user:uTab,sessionCompany,startView:"gw",startGw:12}):
     tab==="os_gateways_pur"?h(OrderStatusBoard,{key:"osgwpur",user:uTab,sessionCompany,startView:"gw",startGw:6}):
     tab==="os_gateways_pm"?h(OrderStatusBoard,{key:"osgwpm",user:uTab,sessionCompany,startView:"gw",startGw:7}):
@@ -73170,6 +73663,7 @@ const SWEEPS = [
   { k:"mev",      l:"Money events card, calendar and app-made ledgers", m:240, run:(by)=>mevSweep(by, true) },   // 2026-11-28T14:00:00Z
   { k:"ebrc",     l:"e-BRC reconciliation (IRMs vs receipts)", m:240, run:(by)=>ebrcSweep(by) },   // 2026-11-28T16:00:00Z
   { k:"hrpay",    l:"HR — discrepancy cards, salary hold, strikes, silent machines", m:240, run:(by)=>hrpSweep(by) },   // 2026-11-29T08:00:00Z
+  { k:"delclk",   l:"Committed delivery clock (GAD/ITP Code 2 and first advance)", m:60, run:(by)=>delClockSync(null, by) },   // 2026-12-08T07:00:00Z
   { k:"stgdue",   l:"Stage cards with no due date", m:240, run:()=>{ STG_DUE_FIXED = false; return stgDueFix(); } } ];
 const sweepCn = (k)=>"__sweep:"+k+"__";
 // 2026-11-27T09:00:00Z: CLOCK GUARD — a computer whose clock is wrong stamped the sweeps hours in the future (27-11 incident: every sweep
@@ -97788,7 +98282,7 @@ async function pmSave(cn, list, user, existing){
 async function pmReceive(m, a, user){
   const amt = Number(a.amount); if(!(amt>0)) throw new Error("Give the amount received."); if(!a.on) throw new Error("Give the date received.");
   let me = ""; try{ me = await despMe(user); }catch(e){}
-  const { error } = await sb.from("pay_receipt_tbl").insert({ milestone_id:m.id, contract_number:m.contract_number, amount:amt, received_on:a.on, ref:a.ref||null, note:a.note||null, by_name:me||user?.username||"" });
+  const { error } = await sb.from("pay_receipt_tbl").insert({ milestone_id:m.id, contract_number:m.contract_number, amount:amt, received_on:a.on, ref:a.ref||null, note:a.note||null, by_name:me||user?.username||"" }); if(!error) delClockSoon([m.contract_number], me||user?.username||"App");
   if(error) throw new Error(/pay_receipt_tbl/.test(error.message||"") ? "Run "+PM_SQL+" first." : error.message);
   const got = r2((Number(m.received_amount)||0)+amt); const due = Number(m.claimed_amount)||0;
   await sb.from("pay_milestone_tbl").update({ received_amount:got, received_on:a.on, status: due>0 && got+0.5<due ? "Part received" : "Received" }).eq("id",m.id);
@@ -108478,6 +108972,7 @@ function StkTypeDialog({ C, A, user, month, onDone, onCancel }){
   const [inv,setInv] = useState(null);   // 349: Raw Material and BOI read from the inventory (the month before the live date: the opening count)
   useEffect(()=>{ let off = false; imtPeriodClosing(month).then(x=>{ if(off || !x) return; setInv(x); setV(s=>({ ...s, ...(types.some(t=>t.code==="RM") ? { RM:String(x.RM) } : {}), ...(types.some(t=>t.code==="BOI") ? { BOI:String(x.BOI) } : { RM:String(accR2(x.RM+x.BOI)) }) })); }); return ()=>{ off = true; }; },[month]);
   const invLocked = (code)=> !!inv && (code==="RM" || code==="BOI");
+  const prodLocked = (code)=> /^Production/.test((P && P.wip_by)||"") && (code==="WIP" || code==="FG");   // 2026-12-08T08:00:00Z
   const may = (grp)=> grp==="rm" ? !!A.close : !!A.wip;
   const num = (s)=> s===""||s==null ? null : accR2(Number(String(s).replace(/[^\d.-]/g,""))||0);
   const sum = (grp)=> accR2(types.filter(t=>t.grp===grp).reduce((n,t)=>n+(num(v[t.code])||0),0));
@@ -108509,8 +109004,8 @@ function StkTypeDialog({ C, A, user, month, onDone, onCancel }){
         h("div",{style:{fontSize:12.5,fontWeight:700}}, STK_GROUPS[g], !may(g) ? h("span",{style:{fontWeight:400,color:colors.muted}}," — "+(g==="rm"?"the Finance & Accounts Manager enters these":"the Finance Director or a super admin enters these")) : null),
         types.filter(t=>t.grp===g).map(t=>h("label",{key:t.code,style:{display:"flex",alignItems:"center",gap:8,margin:"5px 0",fontSize:12.5}},
           h("span",{style:{width:200}}, t.name, h("span",{style:{color:colors.muted,fontSize:11}}," ("+(t.value_rule==="cost"?"cost":"selling value")+")")),
-          h("input",{"data-testid":"stk-"+t.code,value:v[t.code],disabled:!may(g) || invLocked(t.code),title:invLocked(t.code)?"From the inventory — read-only":"",onChange:e=>{ const x = e.target.value; setV(s=>({ ...s, [t.code]:x })); },style:{...inputStyle,width:170,textAlign:"right",background:invLocked(t.code)?"#eef6f1":"#fff"}}),
-          invLocked(t.code) ? h("span",{style:{fontSize:11,color:"#0f6b4f"}},"from the inventory") : null)),
+          h("input",{"data-testid":"stk-"+t.code,value:v[t.code],disabled:!may(g) || invLocked(t.code) || prodLocked(t.code),title:invLocked(t.code)?"From the inventory — read-only":prodLocked(t.code)?"From the Production close — read-only (reopen the month in Production › Production plan & WIP to change it)":"",onChange:e=>{ const x = e.target.value; setV(s=>({ ...s, [t.code]:x })); },style:{...inputStyle,width:170,textAlign:"right",background:invLocked(t.code)?"#eef6f1":"#fff"}}),
+          invLocked(t.code) ? h("span",{style:{fontSize:11,color:"#0f6b4f"}},"from the inventory") : prodLocked(t.code) ? h("span",{style:{fontSize:11,color:"#0f6b4f"}},"from the Production close") : null)),
         g==="rm" && inv ? h("div",{"data-testid":"stk-inv-note",style:{fontSize:11.5,color:"#0f6b4f",margin:"2px 0 4px"}},"Raw Material and BOI are read from the inventory ("+inv.how+"), not typed."+(inv.prov ? " "+inv.prov+" lot"+(inv.prov===1?" is":"s are")+" still provisional (rate not approved) and counted at its present rate." : "")) : null,
         h("div",{style:{fontSize:12,textAlign:"right",fontWeight:700}},"Total "+accInr(sum(g)), !split ? h("span",{style:{fontWeight:400,color:colors.muted}}," · closing entered: "+accInr(g==="rm"?P.rm_closing:P.wip_closing)) : null))),
       split && A.wip ? h("label",{style:{display:"block",fontSize:11.5,color:colors.muted,marginTop:4}},"Note on WIP & FG (optional)",h("input",{value:note,onChange:e=>setNote(e.target.value),style:{...inputStyle,marginTop:3}})) : null,
@@ -108617,7 +109112,7 @@ function AccPeriodClose({ user, A, C, onChanged }){
             h("td",{style:{...accTd,whiteSpace:"nowrap"}}, isFirst ? null : [
               !locked && m>=STK_SPLIT_FROM ? h("button",{key:"stk","data-testid":"stk-open-"+m,style:permBtnStyle(A.close||A.wip,btnSmall),onClick:()=>{ if(!(A.close||A.wip)){ noPermission("enter the closing stock", ACC_WHO.full); return; } setStk(m); }}, stkMissing(C, m).length ? "Enter stock by type ("+stkMissing(C, m).length+" left)" : "Change stock by type") : null,   // 346
               !locked && m<STK_SPLIT_FROM ? h("button",{key:"rm",style:permBtnStyle(A.close,btnSmall),onClick:()=>{ if(!A.close){ noPermission("enter the Raw Material closing stock", ACC_WHO.full); return; } setDlg({ m, kind:"rm" }); }}, accProvisional(p)?"Enter RM stock":"Change RM stock") : null,
-              !locked && m<STK_SPLIT_FROM ? h("button",{key:"wip",style:permBtnStyle(A.wip,{...btnSmall,marginLeft:4}),onClick:()=>{ if(!A.wip){ noPermission("enter the WIP & FG closing", ACC_WHO.fdOnly); return; } setDlg({ m, kind:"wip" }); }}, p.wip_closing===null||p.wip_closing===undefined?"Enter WIP & FG":"Change WIP & FG") : null,
+              !locked && m<STK_SPLIT_FROM ? h("button",{key:"wip",style:permBtnStyle(A.wip,{...btnSmall,marginLeft:4}),onClick:()=>{ if(/^Production/.test(p.wip_by||"")){ alert("The WIP & FG closing for "+accMonthLabel(m)+" comes from the Production close ("+p.wip_by+") and can't be changed here.\n\nTo change it, the "+postLabel("production_manager")+", the "+postLabel("finance_director")+" or a Super Admin reopens the month in Production › 📅 Production plan & WIP and closes it again."); return; } if(!A.wip){ noPermission("enter the WIP & FG closing", ACC_WHO.fdOnly); return; } setDlg({ m, kind:"wip" }); }}, p.wip_closing===null||p.wip_closing===undefined?"Enter WIP & FG":"Change WIP & FG") : null,
               !locked && m<STK_SPLIT_FROM && m>="2026-04" && p.wip_closing!=null ? h("button",{key:"sp","data-testid":"stk-split-"+m,style:{...btnSmall,marginLeft:4},onClick:()=>setStk(m)}, stkHasSplit(C, m) ? "Split ✓" : "Split by type") : null,
               !locked ? h("button",{key:"lk",style:permBtnStyle(A.lock,{...btnSmall,marginLeft:4}),onClick:()=>doLock(m)},"Lock month") : null,
               locked ? h("button",{key:"ul",style:permBtnStyle(A.unlock,btnSmall),onClick:()=>{ if(!A.unlock){ noPermission("unlock a month", ACC_WHO.fdOnly); return; } setUnl(m); }},"Unlock") : null ])); }), "none")),
