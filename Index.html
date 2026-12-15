@@ -77,7 +77,7 @@ td:hover > .hoverPeekPop { display:block; }
 // sessionStorage guard prevents a reload loop if version.txt is ever
 // missing, unreachable, or the network is offline.
 (function(){
-  var APP_BUILD_VERSION = "2026-12-15T16:00:00Z";
+  var APP_BUILD_VERSION = "2026-12-15T17:00:00Z";
   // Published so the app can read it — issue reports record the build they
   // were raised on, which answers a good share of them outright. ONE source:
   // declaring a second copy in the app script would drift on the first build
@@ -15998,7 +15998,7 @@ function DocumentsBox({ mode, entityRef, user, isAdminOrAbove, withMandatoryAuth
   };
 
   // ---- document tab: next entry pre-filled, status, Out/In fix, flags, notes ----
-  const blankNx = { dir:"", status:"", link:"", file:null, what:"", notes:"", fulfil:"" };
+  const blankNx = { dir:"", status:"", link:"", file:null, what:"", notes:"", fulfil:"", extra:null, reason:"", date:"", shot:null };   // 2026-12-15T17:00:00Z
   const [nx,setNx] = useState(blankNx);
   const [override,setOverride] = useState(null);   // {rev} once a Super Admin has unlocked the sequence
   // 149: the trail is the record. Quote: entries editable while the quote is in Draft; Order Acceptance: until the next entry
@@ -16050,29 +16050,47 @@ function DocumentsBox({ mode, entityRef, user, isAdminOrAbove, withMandatoryAuth
   const saveNext = async()=>{
     const d = current && current.doc; if(!d) return;
     const exp = expectedNext(d.revisions);
-    const rev = override ? Number(override.rev) : exp.rev;
-    if(nx.dir!=="Out" && nx.dir!=="In"){ setDirMissing(true); alert("Tick Out (we are sending) or In (we are receiving)."); return; }
-    if(!override && exp.direction && nx.dir!==exp.direction){ alert("By the Out/In sequence this entry is "+exp.direction+" (the last one was "+((d.revisions||[])[0]||{}).direction+"). Tick "+exp.direction+", or ask a Super Admin to override the sequence."); return; }
+    const revsD = d.revisions||[]; const lastE = revsD[0]||null;
+    if(nx.dir!=="Out" && nx.dir!=="In"){ setDirMissing(true); alert("Pick Out (we sent it) or In (the client's reply)."); return; }
+    // 2026-12-15T17:00:00Z: no overrides. The same way as the last entry is only an additional set (A, B, C …) on that revision.
+    const same = !!lastE && nx.dir===lastE.direction;
+    if(same && nx.extra!==true){ alert(nx.dir==="In"
+      ? "The last entry is already Rev "+lastE.rev_number+" In (the client's reply). If these are additional comments on Rev "+lastE.rev_number+", answer Yes to the question. Otherwise our Rev "+((Number(lastE.rev_number)||0)+1)+" Out is missing — log it first."
+      : "The last entry is already Rev "+lastE.rev_number+" Out (we sent it). If these are additional corrections on Rev "+lastE.rev_number+", answer Yes to the question. Otherwise the client's reply on Rev "+lastE.rev_number+" is missing — log it first."); return; }
+    const rev = same ? lastE.rev_number : exp.rev;
+    const sfx = same ? docExtraSfx(revsD, rev, nx.dir) : "";
+    if(same && String(nx.reason||"").trim().length<5){ alert("Give the reason for the additional "+(nx.dir==="In"?"comments":"corrections")+" (Rev "+rev+" "+nx.dir+"-"+sfx+")."); return; }
     if(!nx.status){ alert("Pick a status."); return; }
-    if(nx.noDoc){ if(nx.dir!=="In"){ alert("“No document received” is only for an In entry."); return; } if(!nx.noDocWhy){ alert("Pick why no document came (approved by email, verbal OK, no reply…)."); return; } }   // 2026-12-10T08:00:00Z
-    else if(!confirmDocumentLink(nx.link, "Document "+d.doc_number)) return;
+    { const b = docStatusBucketOf(statuses.find(s=>docStatusName(s)===nx.status), nx.status);
+      if(nx.dir==="Out" && b==="our_action"){ alert("“"+nx.status+"” is the client's code (work pending with us) — it belongs on an In entry.\n\nFor an Out, pick a sent status (e.g. Third Party Action Pending). If you are logging the client's reply, pick In."); return; }
+      if(nx.dir==="In" && b==="third_party_action"){ alert("“"+nx.status+"” means waiting for the client — it belongs on an Out entry.\n\nFor the client's reply, pick their code (Code 1 / 2 / 3)."); return; } }
+    const todayD = toISODate(new Date()); const dt = nx.date || todayD;
+    if(dt > todayD){ alert("The date is in the future."); return; }
+    if(lastE && dt < String(lastE.changed_at||"").slice(0,10)){ alert("The date "+fmtDMY(dt)+" is before the last entry, Rev "+lastE.rev_number+" "+lastE.direction+" on "+fmtDMY(lastE.changed_at)+".\n\n"+(nx.dir==="In"?"A reply can't come before what it answers. ":"")+"Correct the date, or correct the earlier entry with 🛠 Fix."); return; }
+    if(nx.noDoc){ if(nx.dir!=="In"){ alert("“By phone or email” is only for the client's reply (In)."); return; }
+      if(!nx.shot){ alert("Attach the screenshot of the call log / WhatsApp / email — it is the proof of the client's reply."); return; } }
+    else { if(!confirmDocumentLink(nx.link, "Document "+d.doc_number)) return;
+      const fd = docRevFolderDir(nx.link);
+      if(fd && fd!==nx.dir.toUpperCase()){ alert(fd==="IN"
+        ? "The link is in an IN folder (the client's return), but this entry is Out.\n\nIf you are logging the client's reply, pick In. If we sent it, link the file from the OUT folder."
+        : "The link is in an OUT folder (what we sent), but this entry is In.\n\nLink the client's returned file from the IN folder."); return; } }
     if(!String(nx.what).trim()){ alert("Say what changed in this entry."); return; }
     if(!String(nx.notes).trim()){ alert("Notes is required for this entry too."); return; }
     setBusy(true);
     try{
-      const path = await uploadDocFile(entityRef, nx.file);
+      let path = await uploadDocFile(entityRef, nx.file);
+      if(nx.noDoc && nx.shot){ const sp = "quote_"+entityRef+"_proof_"+Date.now()+"_"+String(nx.shot.name||"screenshot.png").replace(/[^a-zA-Z0-9._-]/g,"_");
+        const { error: ue } = await sb.storage.from("quote-documents").upload(sp, nx.shot); if(ue) throw ue; if(!path) path = sp; }
+      const xtra = same ? (nx.dir==="In" ? "Additional comments " : "Additional corrections ")+sfx+" on Rev "+rev+": "+String(nx.reason).trim()+" — " : "";
       const { error } = await sb.from("universal_document_history_tbl").insert({
         document_id:d.id, doc_number:d.doc_number, rev_number:rev, direction:nx.dir, status:nx.status,
-        link:nx.noDoc ? "" : String(nx.link).trim(), file_path:path, lives_in_supabase:!!path, reason:String(nx.what).trim(), notes:(nx.noDoc ? "No document received — "+nx.noDocWhy+". " : "")+String(nx.notes).trim(), changed_by:user?.username||"unknown" });
+        link:nx.noDoc ? "" : String(nx.link).trim(), file_path:path, lives_in_supabase:!!path, reason:xtra+String(nx.what).trim(),
+        notes:(nx.noDoc ? "Reply by phone / email — screenshot attached. " : "")+String(nx.notes).trim(), changed_by:user?.username||"unknown",
+        changed_at: dt===todayD ? new Date().toISOString() : dt+"T12:00:00" });
       if(error) throw error;
       if(nx.fulfil) await sb.from("document_requests_tbl").update({fulfilled_document_id:d.id}).eq("id",nx.fulfil);
-      if(override){
-        const note = "Sequence overridden by Super Admin "+(user?.username||"unknown")+" — logged Rev"+rev+"-"+nx.dir+" instead of the expected Rev"+exp.rev+"-"+exp.direction+".";
-        await sb.from("universal_documents_tbl").update({sequence_flagged:true, sequence_flag_note:note}).eq("id",d.id);
-        await logAudit("UPDATE","universal_documents_tbl",entityRef,note,user?.username||"unknown",null,null);
-      } else {
-        await logAudit("UPDATE","universal_documents_tbl",entityRef,"New entry on "+d.doc_number+" — Rev"+rev+"-"+nx.dir+": "+String(nx.what).trim(),user?.username||"unknown",null,null);
-      }
+      await logAudit("UPDATE","universal_documents_tbl",entityRef,"New entry on "+d.doc_number+" — Rev"+rev+"-"+nx.dir+(sfx?"-"+sfx:"")+": "+xtra+String(nx.what).trim(),user?.username||"unknown",null,null);
+      if(sfx && sfx>="C"){ try{ await loadPostPeople(); await notifyPeople(docCtlPeople(), "📄 "+d.doc_number+" ("+entityRef+"): Rev "+rev+" "+nx.dir+"-"+sfx+" — the "+(sfx==="C"?"3rd":(sfx.charCodeAt(0)-64)+"th")+" additional set of "+(nx.dir==="In"?"client comments":"our corrections")+" on this revision. Reason: "+String(nx.reason).trim(), "docs", { kind:"open", open:{ tab:"doc_control" } }); }catch(e){} }
       const superseded = await supersedeHandovers(d.id, rev, user?.username);
       setNx(blankNx); setOverride(null); setDirMissing(false); setNxOpen(false);
       await refresh();
@@ -16201,7 +16219,7 @@ function DocumentsBox({ mode, entityRef, user, isAdminOrAbove, withMandatoryAuth
   // ---- small pieces ----
   const lbl = (t, req)=>h("div",{style:{fontSize:10.5,color:colors.muted,margin:"8px 0 3px"}},t, req?h("span",{style:{color:"#a3312a",marginLeft:4}},"*"):null);
   const fld = {...inputStyle,padding:"7px 9px",fontSize:12.5};
-  const statusCombo = (value, onChange)=>h(LimitToListCombo,{value, onChange, options:statusNames, placeholder:"Type to find a status…",
+  const statusCombo = (value, onChange, opts)=>h(LimitToListCombo,{value, onChange, options:opts||statusNames, placeholder:"Type to find a status…",
     invalidMessage:v=>"“"+v+"” is not in the Document Status master. Pick one from the list, or add it at Setup → Documents → Document Status Master.", style:fld});
   const linkInputOld = (value, onChange)=>h(React.Fragment,null,
     h("input",{value, onChange:e=>onChange(e.target.value), placeholder:DRIVE_PH, style:fld}),
@@ -16330,7 +16348,11 @@ function DocumentsBox({ mode, entityRef, user, isAdminOrAbove, withMandatoryAuth
   const renderDoc = (t)=>{
     const d = t.doc; const revs = d.revisions||[]; const last = revs[0]||null;
     const exp = expectedNext(revs);
-    const rev = override ? override.rev : exp.rev;
+    const sameW = !!last && !!nx.dir && nx.dir===last.direction;   // 2026-12-15T17:00:00Z
+    const rev = sameW ? last.rev_number : exp.rev;
+    const sfxW = sameW && nx.extra===true ? docExtraSfx(revs, rev, nx.dir) : "";
+    const seqP = (isContract || isPo) ? docSeqProblem(revs) : "";
+    const stOpts = statusNames.filter(n=>{ const b = docStatusBucketOf(statuses.find(s=>docStatusName(s)===n), n); return nx.dir==="Out" ? b!=="our_action" : nx.dir==="In" ? b!=="third_party_action" : true; });
     const linked = reqs.filter(r=>r.fulfilled_document_id===d.id);
     const openSame = openReqs.filter(r=>String(r.category||"").trim().toLowerCase()===String(d.category||"").trim().toLowerCase());
     const fp = d.for_production==null ? prodDefault(d.category) : !!d.for_production;
@@ -16402,24 +16424,36 @@ function DocumentsBox({ mode, entityRef, user, isAdminOrAbove, withMandatoryAuth
         h("div",{style:{flex:1,minWidth:220}},
           h("div",{style:{fontSize:12.5,fontWeight:700}},"Next expected: Rev "+exp.rev+(exp.direction?" · "+(exp.direction==="In"?"In — the client's reply":"Out — we send it"):"")),
           h("div",{style:{fontSize:11.5,color:colors.muted}}, !last ? "No entries yet." : exp.direction==="In" ? "The last entry was Rev "+last.rev_number+" Out, so the reply on it comes back as Rev "+last.rev_number+" In." : "The reply on Rev "+last.rev_number+" is in; the revised document goes Out as Rev "+exp.rev+".")),
-        h("button",{onClick:()=>{ setNx(x=>({...blankNx, link:driveOn(DRIVE.st) ? "" : x.link, dir:exp.direction||"", status: isContract && exp.direction==="Out" && docInfoOnly(d, cats) ? "Info only – Sent for information" : ""})); setDirMissing(false); setNxOpen(true); },style:{...btnPrimary,background:"#1f5c40",padding:"8px 16px",fontSize:12.5}},"Log the next entry")) :
+        h("button",{onClick:()=>{ setNx(x=>({...blankNx, link:driveOn(DRIVE.st) ? "" : x.link, date:toISODate(new Date())})); setDirMissing(false); setNxOpen(true); },style:{...btnPrimary,background:"#1f5c40",padding:"8px 16px",fontSize:12.5}},"Log the next entry")) :
       h("div",{style:{border:"1px solid #1f5c40",background:"#fff",borderRadius:8,padding:"10px 14px"}},
         h("div",{style:{display:"flex",justifyContent:"space-between",alignItems:"center",flexWrap:"wrap",gap:8}},
-          h("div",{style:{fontSize:12.5,fontWeight:700}},"New entry — "+d.doc_number+" · Rev "+rev+(exp.direction&&!override?" — the sequence says "+exp.direction:"")),
-          override ? h("span",{style:{fontSize:11,color:"#a3312a"}},"⚠ Override active — this document will be flagged.",
-              h("input",{type:"number",min:0,value:override.rev,onChange:e=>setOverride({rev:Math.max(0,Number(e.target.value)||0)}),style:{...fld,width:70,marginLeft:8,padding:"3px 6px"}}))
-            : (user?.role==="super_admin" || docAdm) && h("button",{onClick:()=>unlockSequence(d),style:{...btnSmall,fontSize:10.5}},docAdm ? "Override sequence" : "Override sequence (Deletion code)")),
-        h("div",{style:{marginTop:8}}, h(DocDirectionPick,{value:nx.dir,onChange:v=>setNx(x=>({...x,dir:v})),label:"This entry (Rev "+rev+") is:",missing:dirMissing&&!nx.dir,
-          warn:(!override && exp.direction && nx.dir && nx.dir!==exp.direction) ? "The sequence says this entry is "+exp.direction+" (the last one was "+(last&&last.direction)+"). Tick "+exp.direction+", or ask a Super Admin to override the sequence." : null})),
+          h("div",{style:{fontSize:12.5,fontWeight:700}},"New entry — "+d.doc_number+(nx.dir ? " · Rev "+rev+" "+nx.dir+(sfxW?"-"+sfxW:"") : ""))),
+        seqP ? h("div",{"data-testid":"nx-seq-problem",style:{marginTop:8,background:"#fdecea",border:"1px solid #e0b4ae",color:"#a3312a",borderRadius:6,padding:"7px 9px",fontSize:12}},"⚠ Entries out of order: "+seqP+" Correct the wrong entry with 🛠 Fix above before logging new ones.") : null,
+        h("div",{style:{marginTop:8}}, h(DocDirectionPick,{value:nx.dir,onChange:v=>setNx(x=>({...x,dir:v,extra:null,reason:"",status:""})),label:"This entry is:",missing:dirMissing&&!nx.dir,warn:null})),
+        sameW && nx.extra!==true ? h("div",{"data-testid":"nx-extra-ask",style:{background:"#fff6dc",border:"2px solid #d9a521",borderRadius:8,padding:"10px 12px",marginBottom:8}},
+          h("div",{style:{fontWeight:700,fontSize:13}}, nx.dir==="In" ? "Are these additional comments from the client on Rev "+last.rev_number+"?" : "Are these additional corrections we are sending on Rev "+last.rev_number+", before the client replied?"),
+          h("div",{style:{fontSize:11.5,color:colors.muted,marginTop:2}},"The last entry is already Rev "+last.rev_number+" "+last.direction+" ("+fmtDMY(last.changed_at)+")."),
+          nx.extra===false
+            ? h("div",{style:{marginTop:8,background:"#fdecea",border:"1px solid #e0b4ae",color:"#a3312a",borderRadius:6,padding:"7px 9px",fontSize:12}},
+                nx.dir==="In" ? "Then this is a reply to a new revision — but our Rev "+((Number(last.rev_number)||0)+1)+" Out is not logged. Log Rev "+((Number(last.rev_number)||0)+1)+" Out first (the date we sent it, the file from the OUT folder), then this reply."
+                  : "Then this is a new revision — but the client's reply on Rev "+last.rev_number+" is not logged. Log Rev "+last.rev_number+" In first (their code, the file from the IN folder), then this Out.",
+                h("div",null,h("button",{"data-testid":"nx-extra-fix",style:{...btnSmall,marginTop:6,background:"#1f5c40",color:"#fff",borderColor:"#1f5c40",fontWeight:700},onClick:()=>setNx(x=>({...x,dir:x.dir==="In"?"Out":"In",extra:null,reason:"",status:""}))},"Log "+(nx.dir==="In" ? "Rev "+((Number(last.rev_number)||0)+1)+" Out" : "Rev "+last.rev_number+" In")+" first ▸")))
+            : h("div",{style:{display:"flex",gap:8,marginTop:8,flexWrap:"wrap"}},
+                h("button",{"data-testid":"nx-extra-yes",style:{...btnSmall,background:"#d9a521",borderColor:"#d9a521",fontWeight:700},onClick:()=>setNx(x=>({...x,extra:true}))},"Yes — log as Rev "+last.rev_number+" "+nx.dir+"-"+docExtraSfx(revs, last.rev_number, nx.dir)),
+                h("button",{"data-testid":"nx-extra-no",style:btnSmall,onClick:()=>setNx(x=>({...x,extra:false}))},"No"))) : null,
+        sameW && nx.extra===true ? h("div",null, lbl("Reason for the additional "+(nx.dir==="In"?"comments":"corrections")+" (Rev "+rev+" "+nx.dir+"-"+sfxW+")",true),
+          h("input",{"data-testid":"nx-extra-reason",value:nx.reason,onChange:e=>setNx(x=>({...x,reason:e.target.value})),placeholder:"e.g. Client sent nozzle orientation comments separately by mail",style:fld})) : null,
         twoCol(
-          h("div",null, lbl("Status",true), statusCombo(nx.status, v=>setNx(x=>({...x,status:v})))),
-          h("div",null, lbl(nx.noDoc ? "No document received" : IS_LEVAFLOW_SITE ? "Drive link" : "Document file",!nx.noDoc), nx.noDoc
-            ? h("select",{"data-testid":"nx-nodoc-why",value:nx.noDocWhy||"",onChange:e=>setNx(x=>({...x,noDocWhy:e.target.value})),style:fld},h("option",{value:""},"— why no document came —"),["Approved by email","Verbal OK","No reply from the client","Other (say in Notes)"].map(o=>h("option",{key:o,value:o},o)))
+          h("div",null, lbl("Status",true), statusCombo(nx.status, v=>setNx(x=>({...x,status:v})), stOpts)),
+          h("div",null, lbl(nx.dir==="In"?"Date the client replied":"Date sent",true), h("input",{type:"date","data-testid":"nx-date",value:nx.date||toISODate(new Date()),max:toISODate(new Date()),onChange:e=>setNx(x=>({...x,date:e.target.value})),style:fld}))),
+        twoCol(
+          h("div",null, lbl(nx.noDoc ? "Screenshot of the call log / WhatsApp / email" : IS_LEVAFLOW_SITE ? "Drive link" : "Document file",true), nx.noDoc
+            ? h("input",{type:"file","data-testid":"nx-proof",accept:"image/*,application/pdf",onChange:e=>{ const f=e.target.files[0]||null; setNx(x=>({...x,shot:f})); },style:{fontSize:12}})
             : linkInput(nx.link, v=>setNx(x=>({...x,link:v})), { category:d.category, slNo:d.item_sl_no, rev, dir:nx.dir, docNumber:d.doc_number }),
-            nx.dir==="In" ? h("label",{style:{display:"flex",gap:6,alignItems:"center",fontSize:11.5,marginTop:5,color:colors.muted}},h("input",{type:"checkbox","data-testid":"nx-nodoc",checked:!!nx.noDoc,onChange:e=>setNx(x=>({...x,noDoc:e.target.checked,noDocWhy:""}))}),"No document received (approved by email / phone, no reply…)") : null)),
+            nx.dir==="In" ? h("label",{style:{display:"flex",gap:6,alignItems:"center",fontSize:11.5,marginTop:5,color:colors.muted}},h("input",{type:"checkbox","data-testid":"nx-nodoc",checked:!!nx.noDoc,onChange:e=>setNx(x=>({...x,noDoc:e.target.checked,noDocWhy:""}))}),"Reply came by phone or email — no document (screenshot + note needed)") : null)),
         twoCol(
           h("div",null, lbl("What changed",true), h("input",{value:nx.what,onChange:e=>setNx(x=>({...x,what:e.target.value})),placeholder:"e.g. Updated nozzle orientation",style:fld})),
-          h("div",null, lbl("Notes",true), h("input",{value:nx.notes,onChange:e=>setNx(x=>({...x,notes:e.target.value})),style:fld}))),
+          h("div",null, lbl(nx.noDoc?"Note: who said what, and when":"Notes",true), h("input",{value:nx.notes,onChange:e=>setNx(x=>({...x,notes:e.target.value})),placeholder:nx.noDoc?"e.g. Mr X (client QA) gave Code 2 on phone, 10:30 on 14-12":"",style:fld}))),
         twoCol(
           driveOn(DRIVE.st) ? h("div",null) : h("div",null, lbl("PDF file (optional)"), fileInput(f=>setNx(x=>({...x,file:f})))),
           openSame.length>0 ? h("div",null, lbl("Fulfils an open requirement?"),
@@ -74007,10 +74041,23 @@ const docOnBoard = (category)=> !DOC_BOARD_SKIP.test(String(category||"").trim()
 const docSkips = (row)=> !!(row && row.skip_checks);
 const docPickable = (rows)=> (rows||[]).filter(r=>!docSkips(r));
 // 175: the next revision after the latest. A loaded revision never sent (legacy_unsent) goes out at the same Rev.
-// 2026-12-15T16:00:00Z (Mokesh #43): within one revision our Out always comes before the client's In, whatever dates were typed.
-// (A Rev 2 In back-dated before its Rev 2 Out made the app think the drawing was still with the client.)
-function docRevCmp(x,y){ const dr=r=>r && r.direction==="In" ? 1 : 0;
-  return (Number(x.rev_number)||0)-(Number(y.rev_number)||0) || dr(x)-dr(y) || String(x.changed_at||"").localeCompare(String(y.changed_at||"")) || (Number(x.id)||0)-(Number(y.id)||0); }
+// Entries in revision, date and logged order — the app never re-arranges them. A wrong order is shown (docSeqProblem) for
+// Document Control to correct with 🛠 Fix; the entry form refuses a wrong order from 2026-12-15T17:00:00Z.
+function docRevCmp(x,y){
+  return (Number(x.rev_number)||0)-(Number(y.rev_number)||0) || String(x.changed_at||"").localeCompare(String(y.changed_at||"")) || (Number(x.id)||0)-(Number(y.id)||0); }
+// 2026-12-15T17:00:00Z (#43): a client's In dated before our Out on the same revision = entries out of order
+// (only where it hides the real state: the latest entry is our Out, but the client's In on that same revision is already logged, dated earlier)
+function docSeqProblem(revs){
+  const a = (revs||[]).filter(r=>r.direction==="Out" || r.direction==="In").slice().sort(docRevCmp); const L = a[a.length-1];
+  if(!L || L.direction!=="Out") return "";
+  const bad = a.find(r=>r.direction==="In" && Number(r.rev_number)===Number(L.rev_number));
+  return bad ? "Rev "+L.rev_number+" In ("+fmtDMY(bad.changed_at)+") is dated before Rev "+L.rev_number+" Out ("+fmtDMY(L.changed_at)+") — a client's reply can't come before we sent it." : ""; }
+// "R02 - IN - 16.10.2026" / "R2-OUT-10-12-2026" in a Drive link → "IN" / "OUT"
+function docRevFolderDir(link){ let t = String(link||""); try{ t = decodeURIComponent(t.replace(/\+/g," ")); }catch(e){}
+  const m = t.match(/(?:^|[\/\s])R\s?\d+[A-Za-z]?\s*[-_]\s*(IN|OUT)\s*[-_]/i); return m ? m[1].toUpperCase() : ""; }
+// additional entries on one revision: A, B, C … (2nd Out on a Rev = Out-A, 2nd In = In-A)
+function docExtraSfx(revs, rev, dir){ const n = (revs||[]).filter(r=>Number(r.rev_number)===Number(rev) && r.direction===dir).length; return n>0 ? String.fromCharCode(64+n) : ""; }
+function docCtlPeople(){ return Array.from(new Set([...(postHolders("doc_controller")||[]), ...(postHolders("vp_projects")||[])])).filter(Boolean); }
 function docExpectedNext(revs){
   if(!revs || !revs.length) return { rev:0, direction:"Out" };
   const last = revs[revs.length-1];
@@ -81662,7 +81709,7 @@ async function docBoardLoad(){
     const req = (reqs||[]).find(r=>String(r.fulfilled_document_id)===String(d.id))||null;
     items.push({ key:"d"+d.id, kind:"doc", doc:d, req, ct:String(d.entity_id||""), name:d.doc_name||d.category||d.doc_number, no:d.doc_number||"", cno:d.client_doc_no||"", cat:d.category||"", sl:d.item_sl_no,
       revs, last, status, bucket, list, sub, cx, needsUs: !skip && (cx && cx.task_on_enter!=null ? !!cx.task_on_enter : (bucket==="our_action" || !last)), waitingClient, chaseDate, chased:ltrs.length, lastChase, skip, holdNote: docHoldNoteOf(revs),
-      since: last ? last.changed_at : d.created_at, owner: d.owner||null, round: last ? "h"+last.id : "new" });
+      since: last ? last.changed_at : d.created_at, owner: d.owner||null, round: last ? "h"+last.id : "new", seqProblem: docSeqProblem(revs) });
   });
   (reqs||[]).filter(r=>r.entity_type==="contract" && docOnBoard(r.category) && (!r.fulfilled_document_id || !docIds.has(String(r.fulfilled_document_id)))).forEach(r=>{
     items.push({ key:"r"+r.id, kind:"req", doc:null, req:r, ct:String(r.entity_id||""), name:r.category+(r.item_sl_no!=null?" · Sl "+r.item_sl_no:""), no:"", cat:r.category||"", sl:r.item_sl_no,
@@ -81710,8 +81757,10 @@ async function docTasksSync(data, by){
           { const carry = it.doc && it.tasks.find(t=>t.status!=="done" && !t.chase_letter_id && String(t.doc_id||"")===String(it.doc.id) && t.doc_round && t.doc_round!=="req" && t.doc_round!==it.round);
             if(carry){
               const tyN = !it.revs.some(r=>r.direction==="In") ? DOC_TT_INITIAL : DOC_TT_RESUB;
-              const { error: ce } = await sb.from("task_tbl").update({ doc_round:it.round, task_type:tyN, updated_at:now }).eq("id",carry.id);
-              if(!ce){ const was = carry.doc_round; carry.doc_round = it.round; await taskLog(carry.id, "App", "Card kept: "+(it.no||it.cat)+" moved to its latest entry (Rev "+(it.last?it.last.rev_number+" "+it.last.direction+" · "+(it.last.status||""):"")+"); round "+was+" → "+it.round); }
+              const newIn = !!(it.last && it.last.direction==="In");   // 2026-12-15T17:00:00Z: new client comments → new due date
+              const nDue = newIn ? (taskTypeDue(typeOf(tyN),today)||addDaysISO(today,3)) : null;
+              const { error: ce } = await sb.from("task_tbl").update({ doc_round:it.round, task_type:tyN, updated_at:now, ...(nDue?{ due_date:nDue }:{}) }).eq("id",carry.id);
+              if(!ce){ const was = carry.doc_round; carry.doc_round = it.round; await taskLog(carry.id, "App", "Card kept: "+(it.no||it.cat)+" moved to its latest entry (Rev "+(it.last?it.last.rev_number+" "+it.last.direction+" · "+(it.last.status||""):"")+"); round "+was+" → "+it.round+(nDue?"; new client comments — due "+fmtDMY(nDue):"")); }
               continue; } }
           const tyName = it.kind==="req" || !it.revs.some(r=>r.direction==="In") ? DOC_TT_INITIAL : DOC_TT_RESUB;   // 130: resubmission only once the client has returned it
           const ty = typeOf(tyName);
@@ -81940,6 +81989,9 @@ async function docSendFromTask(t, f, username){
   const d = await docBoardLoad();
   const it = d.items.find(x=> (x.doc && String(x.doc.id)===String(t.doc_id)) || (!t.doc_id && x.req && String(x.req.id)===String(t.doc_request_id)));
   if(!it) return { error:"This document is no longer on the Document Control board." };
+  if(it.seqProblem){ try{ await loadPostPeople(); }catch(e){} const dc = docCtlPeople();
+    try{ await notifyPeople(dc, "📄 "+(it.no||it.cat)+" ("+it.ct+"): entries out of order — "+it.seqProblem+" Correct it with 🛠 Fix (contract › Documents). "+(username||"Someone")+" is waiting to send.", "docs", { kind:"open", open:{ tab:"doc_control" } }); }catch(e){}
+    return { error:(it.no||it.cat)+": the entries on this document are out of order, so the app can't tell what comes next.\n\n"+it.seqProblem+"\n\nDocument Control must correct it first (🛠 Fix on the wrong entry, in the contract's Documents). Ask "+(dc.length?dc.join(" or "):"Document Control")+" — they have been told now." }; }
   if(it.kind==="req") return { error:"This document has no number yet. Open Order Status → Document Control and press Send to client ▸ on its card there: the first submission gives it its number." };
   if(!it.needsUs) return { error:"The document is already with the client. The card closes by itself." };
   const exp = docExpectedNext(it.revs);
@@ -82237,6 +82289,23 @@ function DocControlScreen({ user, company, initialPanel, onOpenContract, onOpenT
   const tileDef = allTiles.find(t=>t.key===tile) || null;   // 174
   const tileItems = data.items.filter(it=> !mine || sameName(it.owner, me));
   // 236: WORK ORDER RELEASE of each contract (the go-ahead on its Order Acceptance)
+  // 2026-12-15T17:00:00Z: documents whose entries are out of order — corrected by Document Control with 🛠 Fix (never re-arranged by the app)
+  const seqFixModal = ()=>{ const sp = data.items.filter(it=>it.seqProblem).sort((a,b)=>String(a.ct).localeCompare(String(b.ct)));
+    return h("div",{onClick:e=>{ if(e.target===e.currentTarget) setPanel(null); },style:{position:"fixed",inset:0,background:"rgba(0,0,0,0.4)",zIndex:1200,display:"flex",alignItems:"center",justifyContent:"center",padding:12}},
+      h("div",{"data-testid":"doc-seqfix-list",style:{background:"#fff",borderRadius:8,padding:"16px 18px",width:760,maxWidth:"100%",maxHeight:"85vh",overflowY:"auto"}},
+        h("div",{style:{display:"flex",alignItems:"center",gap:8}},h("div",{style:{fontWeight:700,fontSize:15,flex:1}},"⚠ Fix sequence — "+sp.length+" document"+(sp.length===1?"":"s")),h("button",{style:btnSmall,onClick:()=>setPanel(null)},"Close")),
+        h("div",{style:{fontSize:12,color:colors.muted,margin:"4px 0 10px"}},"These entries are out of order, so the app can't tell what comes next and the document's cards can't be sent. Open the contract › Documents, and on the wrong entry use 🛠 Fix (change Out/In or the date) or Withdraw it. The app never re-arranges entries by itself."),
+        sp.length ? h("table",{style:{width:"100%",borderCollapse:"collapse",fontSize:12.5}},
+          h("thead",null,h("tr",null,["Contract","Document","Problem",""].map(x=>h("th",{key:x,style:{textAlign:"left",padding:"5px 6px",borderBottom:"1px solid "+colors.border,color:colors.muted}},x)))),
+          h("tbody",null, sp.map(it=>h("tr",{key:it.key},
+            h("td",{style:{padding:"6px",borderBottom:"1px solid #eee"}},it.ct+(it.customer?" · "+it.customer:"")),
+            h("td",{style:{padding:"6px",borderBottom:"1px solid #eee"}},it.no||it.name),
+            h("td",{style:{padding:"6px",borderBottom:"1px solid #eee",color:"#a3312a"}},it.seqProblem),
+            h("td",{style:{padding:"6px",borderBottom:"1px solid #eee",whiteSpace:"nowrap"}},
+              h("button",{style:{...btnSmall,fontSize:11},onClick:()=>setPanel({kind:"hist",key:it.key,back:"seqfix"})},"🕘 History"),
+              onOpenContract && data.soBy[it.ct] ? h("button",{style:{...btnSmall,fontSize:11,marginLeft:4},onClick:()=>{ setPanel(null); onOpenContract(data.soBy[it.ct]); }},"Open contract →") : null))))) 
+          : h("div",{style:{fontSize:13,color:"#0f7a5c"}},"✓ All documents are in order.")));
+  };
   const fhOf = (ct)=> data.items.filter(it=>it.ct===ct && it.hold==="Full Hold" && !["code2","info","done"].includes(it.list)).length;
   const woKind = (ct)=>{ const so = data.soBy[ct]; if(!so) return "noso"; const st = so.go_ahead_state||"Hold"; if(woReleased(st)) return "rel"; if(st==="Start Engineering") return "eng"; return fhOf(ct)===0 ? "ready" : "hold"; };
   const despOf = (ct)=> (desp||{})[ct] || "none";   // 239
@@ -83931,7 +84000,8 @@ function DocControlScreen({ user, company, initialPanel, onOpenContract, onOpenT
         h("span",{key:"4",style:{color:"#a06a00",fontWeight:700}},vis.filter(it=>!it.owner && it.list!=="done" && !docParked(it)).length+" unassigned"),
         h("span",{key:"5",style:{color:"#a3312a",fontWeight:700}},vis.filter(it=>it.late).length+" overdue / to chase")
       ],
-      h("button",{style:{...btnSmall,marginLeft:"auto",background:"#2a6db0",color:"#fff",borderColor:"#2a6db0",fontWeight:700},"data-testid":"doc-add-missing",onClick:()=>openAdd("our")},"+ Missing document"),   // 183
+      (()=>{ const n = data.items.filter(it=>it.seqProblem).length; return n ? h("button",{style:{...btnSmall,marginLeft:"auto",background:"#fdecea",borderColor:"#a3312a",color:"#a3312a",fontWeight:700},"data-testid":"doc-seqfix",onClick:()=>setPanel("seqfix")},"⚠ Fix sequence ("+n+")") : null; })(),
+      h("button",{style:{...btnSmall,marginLeft:data.items.some(it=>it.seqProblem)?0:"auto",background:"#2a6db0",color:"#fff",borderColor:"#2a6db0",fontWeight:700},"data-testid":"doc-add-missing",onClick:()=>openAdd("our")},"+ Missing document"),   // 183
       isAdmin && data.addReqs ? h("button",{style:{...btnSmall,...(openAddReqs.length?{background:"#fff4d6",borderColor:"#d4901f",color:"#8a5a10",fontWeight:700}:{})},onClick:()=>setPanel("addreqs"),"data-testid":"doc-addreqs"},"Requests to add ("+openAddReqs.length+")") : null,
       isAdmin ? h("button",{style:btnSmall,onClick:()=>setPanel("reviewadds")},"Review additions") : null,
       isSuper ? h("button",{style:btnSmall,"data-testid":"doc-lists",onClick:()=>{ setLf(null); setPanel("lists"); }},"⚙ Lists") : null,
@@ -83976,6 +84046,7 @@ function DocControlScreen({ user, company, initialPanel, onOpenContract, onOpenT
     panel && panel.kind==="hold" ? holdModal(panel.key, panel.back) : null,   // 216
     panel==="letters" ? lettersModal() : null,
     panel==="report" ? reportModal() : null,
+    panel==="seqfix" ? seqFixModal() : null,
     panel==="add" ? addModal() : null,            // 183
     panel==="addreqs" ? addReqsModal() : null,
     panel==="reviewadds" ? reviewAddsModal() : null,
