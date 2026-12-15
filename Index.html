@@ -77,7 +77,7 @@ td:hover > .hoverPeekPop { display:block; }
 // sessionStorage guard prevents a reload loop if version.txt is ever
 // missing, unreachable, or the network is offline.
 (function(){
-  var APP_BUILD_VERSION = "2026-12-15T20:00:00Z";
+  var APP_BUILD_VERSION = "2026-12-15T20:30:00Z";
   // Published so the app can read it — issue reports record the build they
   // were raised on, which answers a good share of them outright. ONE source:
   // declaring a second copy in the app script would drift on the first build
@@ -50343,6 +50343,9 @@ async function pgMakePlan(row, user, how){
 // are told. The budget is shared over the lots pro rata by lot value. Forwarding is not part of it.
 const PACK_SQL = "structure_contract_packing_2026-11-10.sql";
 const PACK_RE = /packing|wooden\s*box|crate|pallet/i;
+// 2026-12-15T20:30:00Z (#38): a line with Shape Name Plate is never packing, even if its component says "Packing-…" —
+// before this, name plates filed under packing were dropped from the Purchase BOM.
+const pkLine = (l)=> !!l && !/name\s*-?\s*plate|tag\s*plate/i.test(String(l.material_shape||"")) && PACK_RE.test([l.material_shape,l.component,l.sub_assembly,l.material_spec].join(" "));
 async function packGet(cn){
   const { data, error } = await sb.from("contract_packing_tbl").select("*").eq("contract_number",String(cn)).maybeSingle();
   if(error) return { missing: /contract_packing_tbl|relation|schema cache/i.test(error.message||""), err:error.message, row:null };
@@ -50350,7 +50353,7 @@ async function packGet(cn){
 }
 async function packBomLines(cn){
   const { data } = await sb.from("estimate_lines").select("item_sl_no,component,sub_assembly,material_shape,material_spec,qty_required").eq("reference_number",String(cn));
-  return (data||[]).filter(l=>PACK_RE.test([l.material_shape,l.component,l.sub_assembly,l.material_spec].join(" ")));
+  return (data||[]).filter(l=>pkLine(l));
 }
 async function packIssued(cn){
   const { data } = await sb.from("inv_issue_tbl").select("issue_no,issue_date,lines").eq("contract_no",String(cn));
@@ -50635,7 +50638,7 @@ async function pbGroup(cn){
   (ls||[]).forEach(r=>{ const q = (Number(r.qty_required)||0)*(oq.get(Number(r.item_sl_no))||1); if(!(q>0)) return;
     if(hasReal && PBOM_LEGACY_RE.test(String(r.sub_assembly||""))) return;   // 2026-12-12T03:00:00Z: an old order's one-price line, once its real BOM is in
     const oi = OM.get(r.id) || null;
-    if(PACK_RE.test([r.material_shape,r.component,r.sub_assembly,r.material_spec].join(" "))) return;   // packing = the contract's packing box
+    if(pkLine(r)) return;   // packing = the contract's packing box
     const l = { shape:imtT(r.material_shape), spec:imtT(r.material_spec), grade:imtT(r.grade), size:"", uom:imtT(r.uom) };
     const fam = BRC && BRC.fam ? (BRC.fam.get(brK(r.material_shape))||"") : ""; const piece = fam==="CAST" || fam==="FORG" || /^(casting|forging)/i.test(l.shape);   // 2026-11-26T16:00:00Z (BOM Build): each casting is its own pattern — never merged
     const part = piece ? ("Sl "+r.item_sl_no+" "+(r.component||r.sub_assembly||"")).trim() : "";
@@ -50750,7 +50753,7 @@ async function pbFour(cn){
   // Production BOM: the contract's BOM (Technical Head) + the packing box
   const packV = pack.row && !pack.row.no_packing ? Number(pack.row.budget)||0 : 0;
   if(plan && (plan.prod_bom_approved_at || plan.created_at)){ const hasReal = cl.some(l=>imtT(l.material_shape) && !PBOM_LEGACY_RE.test(String(l.sub_assembly||"")));   // 2026-12-12T03:00:00Z: an old order's one-price line is not BOM cost once the real BOM is in
-    const v = cl.filter(l=>!PACK_RE.test([l.material_shape,l.component,l.sub_assembly,l.material_spec].join(" ")) && !(hasReal && PBOM_LEGACY_RE.test(String(l.sub_assembly||"")))).reduce((s,l)=>s+(Number(l.qty_required)||0)*(oq.get(Number(l.item_sl_no))||1)*lineUnitCost(l),0);
+    const v = cl.filter(l=>!pkLine(l) && !(hasReal && PBOM_LEGACY_RE.test(String(l.sub_assembly||"")))).reduce((s,l)=>s+(Number(l.qty_required)||0)*(oq.get(Number(l.item_sl_no))||1)*lineUnitCost(l),0);
     out.prod = { value:pbR(v+packV), pack:packV }; }
   if(pb.row && pb.row.status==="approved") out.budget = { value:pbR((Number(pb.row.total)||0)-(Number(pb.row.to_stock)||0)), at:pb.row.approved_at, by:pb.row.approved_by };
   if(iss.length) out.actual = { value:pbR(iss.reduce((s,r)=>s+(Number(r.value)||0),0)) };
@@ -51712,7 +51715,7 @@ async function boiMap(cn){ const m = new Map(); if(!cn || /^ST\//i.test(String(c
   const { data } = await sb.from("estimate_lines").select("id,open_item").eq("reference_number",String(cn)).not("open_item","is",null);
   (data||[]).forEach(r=>{ if(r.open_item) m.set(r.id, r.open_item); }); return m; }
 const boiLegacy = (l)=> PBOM_LEGACY_RE.test(String((l && l.sub_assembly)||""));
-const boiMat = (l)=> !!imtT(l.material_shape) && (Number(l.qty_required)||0)>0 && !PACK_RE.test([l.material_shape,l.component,l.sub_assembly,l.material_spec].join(" ")) && !boiLegacy(l);
+const boiMat = (l)=> !!imtT(l.material_shape) && (Number(l.qty_required)||0)>0 && !pkLine(l) && !boiLegacy(l);
 const boiTxt = (l)=> [l.material_shape,l.material_spec,l.grade].filter(x=>imtT(x)).join(" · ");
 // 2026-12-15T20:00:00Z (Damodharan #38): every manufactured Sl No needs its own name plate line in the Production BOM.
 // Skipped: bought-out (BOI) / traded Sl Nos and spares. Returns [{sl, what}] of the Sl Nos with no name plate line.
@@ -62722,7 +62725,7 @@ async function plComputeRaw(only, fresh){
   const soBy = new Map(sos.map(s=>[String(s.contract_number), s])), dvBy = new Map(dv.map(x=>[String(x.contract_number), x])), mtcBy = new Map(mtc.map(x=>[String(x.contract_number), x]));
   const ownBy = new Map(own.map(x=>[String(x.contract_number), x.purchase_owner||""])); const moveBy = new Map(moves.filter(m=>m.kind==="prod").map(m=>[String(m.contract_number), m]));
   const loaded = new Set(plans.map(p=>String(p.contract_number))); sos.forEach(s=>{ if(String(s.prod_bom_link||"").trim()) loaded.add(String(s.contract_number)); });
-  const estBy = new Map(); est.forEach(e=>{ const k = String(e.reference_number); if(PACK_RE.test([e.material_shape,e.component,e.sub_assembly,e.material_spec].join(" "))) return; if(!estBy.has(k)) estBy.set(k, []); estBy.get(k).push(e); });
+  const estBy = new Map(); est.forEach(e=>{ const k = String(e.reference_number); if(pkLine(e)) return; if(!estBy.has(k)) estBy.set(k, []); estBy.get(k).push(e); });
   const pbBy = new Map(); pbs.forEach(p=>{ const k = String(p.contract_number); const o = pbBy.get(k); if(!o || (Number(p.round)||0) > (Number(o.round)||0)) pbBy.set(k, p); });
   const calc = await calcP; const poCover = await coverP;
   const rows = pend.map(p=>{ const cn = String(p.cn); const s = soBy.get(cn)||{}; const v = dvBy.get(cn); const c = calc.get(cn); const cm = mtcBy.get(cn);
@@ -77683,7 +77686,7 @@ async function pbomProblems(cn, opt){
   const { ls } = await pbSource(cn);   // the same lines the Purchase BOM takes (OA or stock contract)
   let OM = new Map(); try{ OM = await boiMap(cn); }catch(e){}   // 2026-12-12T03:00:00Z: open lines (Released – open items) are not checked until closed
   const keep = opt && opt.keep;
-  const lines = (ls||[]).filter(l=>(Number(l.qty_required)||0)>0 && !PACK_RE.test([l.material_shape,l.component,l.sub_assembly,l.material_spec].join(" ")) && !PBOM_LEGACY_RE.test(String(l.sub_assembly||"")) && (l.id===keep || !boiOpen({ open_item:OM.get(l.id) })));
+  const lines = (ls||[]).filter(l=>(Number(l.qty_required)||0)>0 && !pkLine(l) && !PBOM_LEGACY_RE.test(String(l.sub_assembly||"")) && (l.id===keep || !boiOpen({ open_item:OM.get(l.id) })));
   const shapes = Array.from(new Set(lines.map(l=>imtT(l.material_shape)).filter(Boolean)));
   let C = null; try{ C = await brLoad(); }catch(e){}
   const [sh, sp, gr] = await Promise.all([ sb.from("materials_shape").select("*"),
@@ -79872,7 +79875,7 @@ async function pbcIssues(cn, opt){
   (ls||[]).forEach(l=>{
     if(boiOpen({ open_item:OM.get(l.id) })) return;
     const shape = String(l.material_shape||"").trim(); if(!shape) return;
-    if(PACK_RE.test([l.material_shape,l.component,l.sub_assembly,l.material_spec].join(" "))) return;
+    if(pkLine(l)) return;
     const f = C.fam.get(brK(shape))||""; if(f==="ATTR"||f==="SERV") return;
     const rule = brRule(C, shape); const q = (Number(l.qty_required)||0)*(oq.get(Number(l.item_sl_no))||1);
     const need = rule.dim_plan || rule.buy_as==="nos";
@@ -80352,7 +80355,7 @@ async function cutListRows(cn){
     sb.from("estimates").select("item_sl_no,item:description,model,order_qty").eq("reference_number",String(cn)) ]);
   const E = new Map((es||[]).map(e=>[Number(e.item_sl_no), e]));
   return (ls||[]).filter(l=>{ return imtT(l.cutting_plan_layout_size) || cutNeeded(brRule(C, l.material_shape)); })
-    .filter(l=>!PACK_RE.test([l.material_shape,l.component,l.sub_assembly,l.material_spec].join(" ")))
+    .filter(l=>!pkLine(l))
     .map(l=>{ const e = E.get(Number(l.item_sl_no))||{}; const ord = Number(e.order_qty)||1; const per = Number(l.cutting_plan_qty)||0;
       return { sl:Number(l.item_sl_no), item:[e.item,e.model].filter(Boolean).join(" "), ord, comp:[l.component,l.sub_assembly].filter(Boolean).join(" · "), mat:[l.material_shape,l.material_spec,l.grade].filter(Boolean).join(" · "),
         size:imtT(l.cutting_plan_layout_size), per, total: per ? per*ord : 0, unit:l.cutting_plan_uom||"Nos", piece:pcParse(l.cutting_plan_layout_size, per) }; })
@@ -80421,7 +80424,7 @@ async function emkLines(cn){
   const { ls, es } = await pbSource(cn);
   const oq = new Map((es||[]).map(e=>[Number(e.item_sl_no), Number(e.order_qty)||1])); const g = new Map();
   (ls||[]).forEach(r=>{ const q = (Number(r.qty_required)||0)*(oq.get(Number(r.item_sl_no))||1); if(!(q>0)) return;
-    if(PACK_RE.test([r.material_shape,r.component,r.sub_assembly,r.material_spec].join(" "))) return;
+    if(pkLine(r)) return;
     const l = { shape:imtT(r.material_shape), spec:imtT(r.material_spec), grade:imtT(r.grade), size:"", uom:imtT(r.uom) };
     const k = pbLineKey(l)+"|"+imtLc(l.uom); if(!g.has(k)) g.set(k, { ...l, key:k, need:0 }); const x = g.get(k); x.need = imtR(x.need+q,4); });
   const lines = [...g.values()].sort((a,b)=>a.shape.localeCompare(b.shape)||a.spec.localeCompare(b.spec));
@@ -94074,7 +94077,7 @@ function mfgMat(D, sl, section){
   const g = MFG_SEC_GRP.find(([sr])=>sr.test(String(section||""))); if(!g || !g[1]) return null;
   const SP = ["drain","leg","nozzle","lifting","davit"]; const secW = SP.find(w=>new RegExp("\\b"+w,"i").test(String(section||"")));
   const lines = D.ls.filter(l=>{ if(Number(l.item_sl_no)!==Number(sl)) return false; const txt = String(l.component||"")+" "+String(l.sub_assembly||"");
-    if(typeof PACK_RE!=="undefined" && PACK_RE.test([l.material_shape,txt].join(" "))) return false;
+    if(typeof pkLine!=="undefined" && pkLine({ material_shape:l.material_shape, component:txt })) return false;
     if(g[0].source==="."){ const lw = SP.find(w=>new RegExp("\\b"+w,"i").test(txt)); if(secW) return lw===secW; if(lw) return false; }
     return g[1].test(txt); });
   if(!lines.length) return null;
@@ -96326,7 +96329,7 @@ async function psCompute(M, cns){
       if(!req.length) return { ...base, undef:true, why:"start materials not set on "+code };
       if(req.some(r=>r.m==="bought")) return { ...base, trade:true, why:"bought item — skips this stage" };
       // 2026-11-26T04:30:00Z: drains, vents, filter parts … are told by the COMPONENT name only (the sub-assembly carries the BOM's own name, e.g. "Prod BOM basket-80nb")
-      const Lall = myLines.filter(l=>Number(l.item_sl_no)===sl && !PACK_RE.test([l.material_shape,l.component].join(" ")));
+      const Lall = myLines.filter(l=>Number(l.item_sl_no)===sl && !pkLine({ material_shape:l.material_shape, component:l.component }));
       const L = Lall.filter(l=>!PS_OFF_BODY.test(String(l.component||"")));
       const R = req.map(r=>{
         const lr0 = L.filter(l=>psShapeOk(r.m, l.material_shape));
