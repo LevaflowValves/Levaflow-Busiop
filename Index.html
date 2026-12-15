@@ -77,7 +77,7 @@ td:hover > .hoverPeekPop { display:block; }
 // sessionStorage guard prevents a reload loop if version.txt is ever
 // missing, unreachable, or the network is offline.
 (function(){
-  var APP_BUILD_VERSION = "2026-12-15T19:30:00Z";
+  var APP_BUILD_VERSION = "2026-12-15T20:00:00Z";
   // Published so the app can read it — issue reports record the build they
   // were raised on, which answers a good share of them outright. ONE source:
   // declaring a second copy in the app script would drift on the first build
@@ -51714,6 +51714,35 @@ async function boiMap(cn){ const m = new Map(); if(!cn || /^ST\//i.test(String(c
 const boiLegacy = (l)=> PBOM_LEGACY_RE.test(String((l && l.sub_assembly)||""));
 const boiMat = (l)=> !!imtT(l.material_shape) && (Number(l.qty_required)||0)>0 && !PACK_RE.test([l.material_shape,l.component,l.sub_assembly,l.material_spec].join(" ")) && !boiLegacy(l);
 const boiTxt = (l)=> [l.material_shape,l.material_spec,l.grade].filter(x=>imtT(x)).join(" · ");
+// 2026-12-15T20:00:00Z (Damodharan #38): every manufactured Sl No needs its own name plate line in the Production BOM.
+// Skipped: bought-out (BOI) / traded Sl Nos and spares. Returns [{sl, what}] of the Sl Nos with no name plate line.
+async function npMissingSl(cn){
+  const [{ data: es, error: e1 }, { data: ls, error: e2 }] = await Promise.all([
+    sb.from("estimates").select("item_sl_no,description,route_template,trade").eq("reference_number",String(cn)),
+    sb.from("estimate_lines").select("item_sl_no,material_shape,material_spec,component").eq("reference_number",String(cn)) ]);
+  if(e1 || e2) throw (e1 || e2);   // can't read the BOM → no block (the per-contract check still runs)
+  // a name plate line = "name plate" in its shape, spec or component (B, 15-12-2026). Wrong shape or two plates on one item = a warning only.
+  const re = /name\s*-?\s*plate|tag\s*plate/i; const n = {}, wrong = {};
+  (ls||[]).forEach(l=>{ const k = String(l.item_sl_no); if(!re.test([l.material_shape,l.material_spec,l.component].join(" "))) return;
+    n[k] = (n[k]||0) + 1; if(!re.test(String(l.material_shape||""))) wrong[k] = String(l.material_shape||"").trim() || "(blank)"; });
+  const seen = new Set(), miss = [], warn = [];
+  (es||[]).forEach(e=>{ const k = String(e.item_sl_no); if(seen.has(k)) return; seen.add(k);
+    if(String(e.route_template||"").trim()==="BOI") return;
+    if(e.trade && (e.trade.status==="concurred" || e.trade.boi)) return;
+    if(/spare/i.test(String(e.description||""))) return;
+    const what = String(e.description||"").split("\n")[0].slice(0,50);
+    if(!n[k]) miss.push({ sl:e.item_sl_no, what });
+    else { if(wrong[k]) warn.push("Sl "+e.item_sl_no+": the name plate line is under Shape “"+wrong[k]+"” — change the Shape to Name Plate");
+      if(n[k]>1) warn.push("Sl "+e.item_sl_no+": "+n[k]+" name plate lines — an item has one name plate (a UL plate replaces the other)"); } });
+  const bySl = (a,b)=>(Number(a.sl)||0)-(Number(b.sl)||0);
+  return { miss:miss.sort(bySl), warn }; }
+function npMissingMsg(cn, miss){ return "The Production BOM of "+cn+" has no name plate line on "+(miss.length===1?"Sl No ":"these Sl Nos:\n")+miss.map(m=>"  • Sl "+m.sl+(m.what?" — "+m.what:"")).join("\n")+
+  "\n\nEvery manufactured item needs its own name plate line (Shape: Name Plate, with its spec and grade), so Purchase can buy it from the BOM. Add it on each Sl No, then approve.\n(Bought-out / traded Sl Nos and spares are not asked.)"; }
+// warnings don't stop the approval — they are shown in the confirm
+async function npCheck(cn){ let r = { miss:[], warn:[] }; try{ r = await npMissingSl(cn); }catch(e){}
+  if(r.miss.length){ alert(npMissingMsg(cn, r.miss)); return false; }
+  if(r.warn.length && !confirm("Name plates on "+cn+" — please correct when you can:\n  • "+r.warn.join("\n  • ")+"\n\nApprove anyway?")) return false;
+  return true; }
 async function boiStat(cn){
   const [{ data: ls }, { data: es }] = await Promise.all([ sb.from("estimate_lines").select("*").eq("reference_number",String(cn)).order("item_sl_no").order("sl_no"), sb.from("estimates").select("item_sl_no,order_qty").eq("reference_number",String(cn)) ]);
   const oq = new Map((es||[]).map(e=>[Number(e.item_sl_no), Number(e.order_qty)||1]));
@@ -51869,6 +51898,7 @@ function ProdBomApproveChip({ contractInfo, user }){
       { let S = null; try{ S = await boiStat(cn); }catch(e){} const bm = boiApproveMsg(cn, S); if(bm){ alert(bm); setBoiOpenM(true); return; } }   // 2026-12-12T03:00:00Z: open items
       { let pp = []; try{ pp = await pbomProblems(cn); }catch(e){} if(pp.length){ alert(pbomApproveMsg(cn, pp)); return; } }   // 2026-12-06T18:00:00Z
       { const pc = await pbcIssues(cn); if(pc.missing){ alert("Run "+BR_SQL+" first (both companies)."); return; } if(pc.err){ alert(pc.err); return; } if(pc.bad){ setChk("re"); return; } }   // 2026-11-22T17:30:00Z
+      if(!(await npCheck(cn))) return;   // 2026-12-15T20:00:00Z: name plate on every manufactured Sl No
       if(!confirm("Re-approve the Production BOM of "+cn+"?\n\nChanged "+fmtDMY(plan.bom_changed_at)+" by "+(plan.bom_changed_by||"")+": "+(plan.bom_change_reason||""))) return;
       const emp = await pgEmp(user); const me = (emp && emp.employee_name) || user.username || "";
       const { error } = await sb.from("proc_plan_tbl").update({ bom_reapproved_at:new Date().toISOString(), bom_reapproved_by:me }).eq("id",plan.id); if(error){ alert(error.message); return; }
@@ -51896,6 +51926,7 @@ function ProdBomApproveChip({ contractInfo, user }){
       { let pp = []; try{ pp = await pbomProblems(cn); }catch(e){} if(pp.length){ alert(pbomApproveMsg(cn, pp)); return; } }   // 2026-12-06T18:00:00Z: strict at the source — no override
       { const pc = await pbcIssues(cn); if(pc.missing){ alert("Run "+BR_SQL+" first (both companies)."); return; } if(pc.err){ alert(pc.err); return; } if(pc.bad){ setChk("approve"); return; } }   // 2026-11-22T17:30:00Z: spec / grade / Buy as first
       { const miss = pgMandMissing(forms).filter(n=>n!=="Packing box"); if(miss.length){ alert("The Production BOM of "+cn+" has no:\n  • "+miss.join("\n  • ")+"\n\nAdd it to the Production BOM — every order needs a name plate. The approval waits until it is there."); return; } }
+      if(!(await npCheck(cn))) return;   // 2026-12-15T20:00:00Z: name plate on every manufactured Sl No
       // 2026-11-10T16:00: packing is one box for the whole contract (not a BOM line) — unless the BOM already carries packing lines (older contracts)
       { const g = await packGet(cn);
         if(g.missing){ alert("Run "+PACK_SQL+" first (both companies)."); return; }
