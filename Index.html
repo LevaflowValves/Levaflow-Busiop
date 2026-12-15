@@ -77,7 +77,7 @@ td:hover > .hoverPeekPop { display:block; }
 // sessionStorage guard prevents a reload loop if version.txt is ever
 // missing, unreachable, or the network is offline.
 (function(){
-  var APP_BUILD_VERSION = "2026-12-15T17:00:00Z";
+  var APP_BUILD_VERSION = "2026-12-15T18:00:00Z";
   // Published so the app can read it — issue reports record the build they
   // were raised on, which answers a good share of them outright. ONE source:
   // declaring a second copy in the app script would drift on the first build
@@ -4403,6 +4403,7 @@ function DriveFixDialog({ d, row, entType, entityRef, user, onDone, onClose }){
   const [g,setG] = useState(null); const [me,setMe] = useState(null); const [code,setCode] = useState(""); const [ok,setOk] = useState(null);
   const [act,setAct] = useState(""); const [why,setWhy] = useState(""); const [busy,setBusy] = useState(""); const [msg,setMsg] = useState(null);
   const [mv,setMv] = useState({ ref:"", docs:null, docId:"" });
+  const [dr,setDr] = useState({ date:String(row.changed_at||"").slice(0,10), rev:String(row.rev_number??"") });   // 2026-12-15T18:00:00Z: correct date / Rev
   const latest = ((d.revisions||[])[0]||{}).id===row.id;
   const editedByOther = (Array.isArray(row.edited_log)?row.edited_log:[]).some(e=>e && e.by && e.by!==row.changed_by);
   const acted = !latest || editedByOther;
@@ -4437,8 +4438,25 @@ function DriveFixDialog({ d, row, entType, entityRef, user, onDone, onClose }){
         await logRow({ link }, [act==="replace" ? "file replaced"+(old?" ("+old.name+" marked superseded)":"") : files.length+" file(s) added to this Rev"]);
       } else if(act==="undo"){
         if(!latest){ setMsg({ tone:"bad", text:"Only the last entry of a document can be undone. Undo the later entries first." }); return; }
-        const it = await findItem(); if(it){ setBusy("Marking the file superseded…"); await driveCall("supersede", { id:it.id, fixCode:ok.code||"", reason:why.trim() }); }
+        // 2026-12-15T18:00:00Z: the file is marked superseded only if no other entry uses it (an In and a wrong Out can share the client's file)
+        let shared = false; if(row.link){ const { data: sh } = await sb.from("universal_document_history_tbl").select("id").eq("link",row.link).neq("id",row.id).limit(1); shared = !!(sh && sh.length); }
+        const it = shared ? null : await findItem(); if(it){ setBusy("Marking the file superseded…"); await driveCall("supersede", { id:it.id, fixCode:ok.code||"", reason:why.trim() }); }
         setBusy("Undoing…"); const r = await docDeleteEntry(entityRef, d, row, "Withdrawn — undone: "+why.trim()+" ("+ok.how+")", user?.username||"", null); if(r.err){ setBusy(""); setMsg({ tone:"bad", text:r.err }); return; }
+      } else if(act==="date"){   // 2026-12-15T18:00:00Z: correct the date or the Rev number — only if the entries then follow Out / In order
+        const nd = dr.date, nr = Number(dr.rev);
+        if(!nd || nd > toISODate(new Date())){ setMsg({ tone:"bad", text:"Give a date — today or earlier." }); return; }
+        if(!(nr>=0) || String(dr.rev).trim()===""){ setMsg({ tone:"bad", text:"Give the Rev number (0, 1, 2 …)." }); return; }
+        const sameDay = String(row.changed_at||"").slice(0,10)===nd;
+        const nAt = sameDay ? row.changed_at : nd+"T12:00:00";
+        const after = (d.revisions||[]).map(x=>x.id===row.id ? { ...x, changed_at:nAt, rev_number:nr } : x).filter(x=>x.direction==="Out" || x.direction==="In").slice().sort(docRevCmp);
+        for(let i=1;i<after.length;i++){ const a = after[i-1], b = after[i]; if(a.id!==row.id && b.id!==row.id) continue;   // only the corrected entry and its neighbours
+          if(String(b.changed_at||"").slice(0,10) < String(a.changed_at||"").slice(0,10)){ setMsg({ tone:"bad", text:"Then Rev "+b.rev_number+" "+b.direction+" ("+fmtDMY(b.changed_at)+") would come before Rev "+a.rev_number+" "+a.direction+" ("+fmtDMY(a.changed_at)+"). Pick a date that keeps the entries in order." }); return; }
+          if(a.direction==="Out" && b.direction==="In" && Number(b.rev_number)!==Number(a.rev_number)){ setMsg({ tone:"bad", text:"Then the client's reply Rev "+b.rev_number+" In would follow our Rev "+a.rev_number+" Out — a reply is on the same Rev as what we sent." }); return; }
+          if(a.direction==="In" && b.direction==="Out" && Number(b.rev_number)!==Number(a.rev_number)+1){ setMsg({ tone:"bad", text:"Then our Rev "+b.rev_number+" Out would follow the client's Rev "+a.rev_number+" In — the next Out after a reply is Rev "+((Number(a.rev_number)||0)+1)+"." }); return; } }
+        const sq = docSeqProblem(after); if(sq){ setMsg({ tone:"bad", text:"Still out of order: "+sq }); return; }
+        const ch = []; if(!sameDay) ch.push("date "+fmtDMY(row.changed_at)+" → "+fmtDMY(nd)); if(Number(row.rev_number)!==nr) ch.push("Rev "+row.rev_number+" → "+nr);
+        if(!ch.length){ setMsg({ tone:"warn", text:"Nothing changed — change the date or the Rev." }); return; }
+        setBusy("Correcting…"); await logRow({ changed_at:nAt, rev_number:nr }, ch);
       } else if(act==="move"){
         if(!latest){ setMsg({ tone:"bad", text:"Only the last entry of a document can be moved. Undo the later entries first." }); return; }
         const tgt = (mv.docs||[]).find(x=>String(x.id)===String(mv.docId)); if(!tgt){ setMsg({ tone:"bad", text:"Pick the document it belongs to." }); return; }
@@ -4474,6 +4492,10 @@ function DriveFixDialog({ d, row, entType, entityRef, user, onDone, onClose }){
       opt("replace","Replace file","Right slot, wrong file. The new file goes into the same Rev folder; the wrong one is marked superseded. The Rev number does not change."),
       opt("add","Add to this Rev","A page or attachment was missing. The files join the same Rev folder — no new Rev."),
       opt("move","Move to correct place","Wrong document or wrong contract. The file and the entry move together; the Rev is worked out again there."+(latest?"":" (Only the last entry can be moved.)")),
+      opt("date","Correct the date or Rev number","Typed on the wrong day, or with the wrong Rev. The app checks the entries still follow Out / In order before it saves."),
+      act==="date" ? h("div",{ style:{ padding:"6px 9px", background:"#faf9f4", borderRadius:6, marginBottom:6, display:"flex", gap:10, flexWrap:"wrap", alignItems:"center" } },
+        h("label",{ style:{ fontSize:12 } },"Date ", h("span",{ style:{ color:"#c9372c" } },"*"), " ", h("input",{ type:"date", "data-testid":"fix-date", value:dr.date, max:toISODate(new Date()), onChange:e=>setDr(x=>({ ...x, date:e.target.value })), style:{ ...inputStyle, width:160 } })),
+        h("label",{ style:{ fontSize:12 } },"Rev ", h("span",{ style:{ color:"#c9372c" } },"*"), " ", h("input",{ type:"number", min:0, "data-testid":"fix-rev", value:dr.rev, onChange:e=>setDr(x=>({ ...x, rev:e.target.value })), style:{ ...inputStyle, width:80 } }))) : null,
       opt("undo","Undo last entry","Wrong direction or wrong step. The entry is withdrawn (kept struck through) and its file marked superseded. Then save it properly."+(latest?"":" (Only the last entry can be undone.)")),
       act==="move" ? h("div",{ style:{ padding:"6px 9px", background:"#faf9f4", borderRadius:6, marginBottom:6 } },
         h("div",{ style:{ display:"flex", gap:6, alignItems:"center" } }, h("span",{ style:{ fontSize:12 } },"Contract / quote number ", h("span",{ style:{ color:"#c9372c" } },"*")),
