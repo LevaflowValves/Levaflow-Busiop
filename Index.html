@@ -77,7 +77,7 @@ td:hover > .hoverPeekPop { display:block; }
 // sessionStorage guard prevents a reload loop if version.txt is ever
 // missing, unreachable, or the network is offline.
 (function(){
-  var APP_BUILD_VERSION = "2026-12-15T20:30:00Z";
+  var APP_BUILD_VERSION = "2026-12-15T21:30:00Z";
   // Published so the app can read it — issue reports record the build they
   // were raised on, which answers a good share of them outright. ONE source:
   // declaring a second copy in the app script would drift on the first build
@@ -18458,6 +18458,8 @@ function ContractStatusBanner({ contractInfo, quoteHeaderRow, user, onChanged, o
     h("div",{"data-oasub":"sum",style:{display:"flex",gap:14,flexWrap:"wrap",alignItems:"center",padding:"8px 12px",background:"#fff",border:"1px solid "+colors.border,borderRadius:6}},
       h("span",{style:{fontSize:12,fontWeight:700}},"Contract "+contractInfo.contract_number),
       h("span",{style:{fontSize:11,color:colors.muted}},"from Quote "+qtLabel(contractInfo.quote_reference_number)),
+      onEditDetails ? h("span",{"data-testid":"oa-edit-details",onClick:()=>onEditDetails(),title:"Change Drawings, QAP, Inspection By, Late Delivery (LD) or the signatory",
+        style:{fontSize:10.5,cursor:"pointer",borderRadius:9,padding:"2px 8px",fontWeight:600,background:"#eef0f6",color:"#3b4a7a"}},"✎ Edit OA details (LD …)") : null,   // 2026-12-15T21:30:00Z Ramesh #32
       // Opens the required-fields form. Counts the header fields still
       // blank plus the billing address if that is outstanding, so the
       // number on the button is the number of things actually stopping
@@ -26459,7 +26461,7 @@ function SavedEstimates({ autoFile, user, sessionCompany, openTarget, onConsumed
         refreshKey: documentRequests.length+"|"+quoteDocuments.length
       })),
       mode==="contract" && showEditContractDetails && h(SaleOrderHeaderModal,{
-        contractRow: contractInfo,
+        contractRow: contractInfo, user,
         onCancel: ()=>setShowEditContractDetails(false),
         onSaved: ()=>{ setShowEditContractDetails(false); if(onContractInfoChanged) onContractInfoChanged(); }
       }),
@@ -30860,7 +30862,7 @@ async function advanceContractNumberSuggestion(usedNumber, username){
 // QAP Conditions, Inspection By, Dispatch Through, Late Delivery,
 // Dispatch To, Billing Address (defaults from the Customer record,
 // overridable), Shipping Address (always typed fresh, no default).
-function SaleOrderHeaderModal({ contractRow, onCancel, onSaved }){
+function SaleOrderHeaderModal({ contractRow, onCancel, onSaved, user }){
   // Fixed (24 Aug) — this always started from hardcoded defaults
   // regardless of what was already saved on contractRow, so reopening
   // this editor silently discarded prior edits and re-saving overwrote
@@ -30884,6 +30886,59 @@ function SaleOrderHeaderModal({ contractRow, onCancel, onSaved }){
   });
   const [saving,setSaving] = useState(false);
   const [justSaved,setJustSaved] = useState(false);
+  // ===== 2026-12-15T21:30:00Z (Ramesh #32): edit LD and the other OA details after the OA is approved / sent =====
+  // Approved -> a reason, and the Commercial Terms approval is asked again. Sent to the client -> also an OA edit code
+  // from the VP Projects or a Super Admin (they themselves need none). Addresses keep their own Edit addresses flow.
+  const oeCn = contractRow.contract_number;
+  const oeApproved = !!contractRow.commercial_approved_by;
+  const oeSent = !!contractRow.oa_issued_on || !soBeforeOa(contractRow.status);
+  const oeLocked = oeApproved || oeSent;
+  const [oe,setOe] = useState({ why:"", code:"", msg:"", gave:"", vp:[], keys:[] });
+  useEffect(()=>{ let dead = false; (async()=>{ let vp = [], keys = [];
+      try{ await loadPostPeople(); vp = postHolders("vp_projects")||[]; }catch(e){}
+      try{ const r = await myPostKeys(user); keys = r.keys||[]; }catch(e){}
+      if(!dead) setOe(o=>({ ...o, vp, keys })); })(); return ()=>{ dead = true; }; },[oeCn]);
+  const oeIsSA = !!user && user.role==="super_admin";
+  const oeMayGive = oeIsSA || (oe.keys||[]).includes("vp_projects");
+  const oeGiversTxt = ()=> [ ...(oe.vp||[]), saNamesTxt() ].filter(Boolean).join(" or ");
+  const OE_FIELDS = [["drawings_required","Drawings"],["qap_conditions","QAP Conditions"],["inspection_by","Inspection By"],["late_delivery","Late Delivery (LD)"],["signatory_name","Signatory Name"],["signatory_designation","Signatory Designation"]];
+  const oeChanges = ()=> OE_FIELDS.filter(([k])=>String(f[k]||"").trim()!==String(contractRow[k]||"").trim()).map(([k,l])=>({ k, l, from:String(contractRow[k]||"").trim()||"(blank)", to:String(f[k]||"").trim()||"(blank)" }));
+  const oeGiveCode = async()=>{ const code = String(Math.floor(100000+Math.random()*900000));
+    const { error } = await sb.from("authorization_codes").insert({ code, code_type:"oa_edit", generated_by:user?.username||"unknown", expires_at:new Date(Date.now()+24*3600e3).toISOString(), reference_number:"OAEDIT:"+oeCn, note:"OA edit code (OA details after the OA was sent) — "+oeCn, used:false });
+    if(error){ setOe(o=>({ ...o, msg:"✗ Could not make the OA edit code: "+error.message })); return; }
+    try{ await logAudit("INSERT","authorization_codes","OAEDIT:"+oeCn,"Made an OA edit code for "+oeCn, user?.username||"unknown", null, null); }catch(e){}
+    setOe(o=>({ ...o, gave:code, msg:"" })); };
+  const oeAsk = async()=>{ const to = Array.from(new Set([ ...(oe.vp||[]), ...((typeof SA_NAMES_LAST!=="undefined" && SA_NAMES_LAST)||[]) ].filter(Boolean)));
+    if(!to.length){ setOe(o=>({ ...o, msg:"✗ Nobody holds the VP Projects post and no Super Admin was found — tell "+POST_VACANT_CONTACT+"." })); return; }
+    try{ await notifyPeople(to, "🔑 "+(user?.username||"")+" asks for an OA edit code for "+oeCn+(contractRow.customer_name?" ("+contractRow.customer_name+")":"")+" — the OA was already sent to the client. Reason: "+(String(oe.why||"").trim()||"(not written yet)"), "so_approval", { kind:"act", open:{ contract:oeCn }, group:"oaedit:"+oeCn });
+      setOe(o=>({ ...o, msg:"✓ Asked "+to.join(", ")+" (their bell). Type the OA edit code here when you get it." })); }catch(e){ setOe(o=>({ ...o, msg:"✗ Could not send: "+(e.message||e) })); } };
+  const saveLocked = async()=>{
+    const ch = oeChanges(); const why = String(oe.why||"").trim();
+    if(!ch.length){ setOe(o=>({ ...o, msg:"Nothing changed — change a field first." })); return; }
+    if(why.length<3){ setOe(o=>({ ...o, msg:"✗ Write the reason for the change (e.g. client's PO amendment no. 2 changed the LD clause)." })); return; }
+    let codeBy = null, codeRow = null;
+    if(oeSent && !oeMayGive){ const c = String(oe.code||"").trim();
+      if(!c){ setOe(o=>({ ...o, msg:"✗ The OA was already sent to the client, so this change needs an OA edit code from "+oeGiversTxt()+". Press Ask, or type the code." })); return; }
+      const { data, error } = await sb.from("authorization_codes").select("*").eq("code",c).eq("code_type","oa_edit").eq("used",false).limit(5);
+      if(error){ setOe(o=>({ ...o, msg:"✗ Could not check the OA edit code: "+error.message })); return; }
+      codeRow = (data||[]).find(r=>(!r.reference_number || r.reference_number==="OAEDIT:"+oeCn) && (!r.expires_at || new Date(r.expires_at)>new Date()));
+      if(!codeRow){ setOe(o=>({ ...o, msg:"✗ That OA edit code is wrong, used or older than 24 hours, or was made for another OA. Ask "+oeGiversTxt()+" for a new one." })); return; }
+      codeBy = codeRow.generated_by||""; }
+    setSaving(true);
+    try{
+      const patch = {}; ch.forEach(x=>{ patch[x.k] = f[x.k]; });
+      if(oeApproved){ patch.commercial_approved_by = null; patch.commercial_approved_at = null; }
+      const { data, error } = await sb.from("sale_order_tbl").update(patch).eq("id",contractRow.id).select().single();
+      if(error) throw error;
+      if(codeRow){ try{ await sb.from("authorization_codes").update({ used:true, used_by:user?.username||null, used_at:new Date().toISOString() }).eq("id",codeRow.id); }catch(e){} }
+      const txt = ch.map(x=>x.l+": "+x.from+" → "+x.to).join("; ");
+      try{ await logAudit("UPDATE","sale_order_tbl",oeCn,"OA details changed after "+(oeSent?"the OA was sent":"approval")+" — "+txt+" — reason: "+why+(codeBy?" — OA edit code from "+codeBy:"")+(oeApproved?" — Commercial Terms approval asked again":""), user?.username||"unknown", Object.fromEntries(ch.map(x=>[x.k,contractRow[x.k]??null])), patch); }catch(e){}
+      try{ const N = await soApproverNames(); let sh = []; try{ await loadPostPeople(); sh = postHolders("sales_head")||[]; }catch(e){}
+        const to = Array.from(new Set([ ...(N.accounts||[]), ...sh, contractRow.created_by ].filter(Boolean))).filter(n=>!sameName(n, user?.username));
+        if(to.length) await notifyPeople(to, (ch.some(x=>x.k==="late_delivery")?"⚠ LD changed":"✎ OA details changed")+" on "+oeCn+(contractRow.customer_name?" ("+contractRow.customer_name+")":"")+" by "+(user?.username||"")+": "+txt+". Reason: "+why+(oeApproved?" — please approve the Commercial Terms again.":""), "so_approval", { kind:"act", open:{ contract:oeCn }, target:'[data-testid="so-approve-commercial_approved"]', group:"oaedit:"+oeCn+":"+Date.now() }); }catch(e){}
+      setSaving(false); setJustSaved(true); setTimeout(()=>onSaved(data), 900);
+    } catch(e){ setOe(o=>({ ...o, msg:"✗ Couldn't save: "+(e.message||e) })); setSaving(false); }
+  };
   useEffect(()=>{
     if(contractRow.billing_address) return; // already has a real value — don't clobber it with the customer's city/country
     (async()=>{
@@ -30893,6 +30948,7 @@ function SaleOrderHeaderModal({ contractRow, onCancel, onSaved }){
     })();
   },[contractRow.customer_name]);
   const save = async()=>{
+    if(oeLocked) return saveLocked();   // 2026-12-15T21:30:00Z
     // Billing Address is no longer required to save here (24 Aug
     // follow-up) — the ContractStatusBanner owns enforcing/overriding it
     // now, since Billing Address is the one field a plain user can
@@ -30948,26 +31004,45 @@ function SaleOrderHeaderModal({ contractRow, onCancel, onSaved }){
   return h("div",{style:{position:"fixed",top:0,left:0,right:0,bottom:0,background:"rgba(0,0,0,0.45)",zIndex:1300,display:"flex",alignItems:"center",justifyContent:"center",padding:20}},
     h("div",{style:{background:"#fff",borderRadius:8,padding:"22px 26px",width:480,maxWidth:"100%",maxHeight:"calc(88vh / var(--uiz,1))",overflowY:"auto"}},
       h("div",{style:{fontWeight:700,fontSize:15,marginBottom:4}},"Order Acceptance Details — "+contractRow.contract_number),
-      h("div",{style:{fontSize:11.5,color:colors.muted,marginBottom:16}},"A few things a Quote doesn't need but an Order Acceptance does."),
+      h("div",{style:{fontSize:11.5,color:colors.muted,marginBottom:oeLocked?8:16}},"A few things a Quote doesn't need but an Order Acceptance does."),
+      oeLocked ? h("div",{"data-testid":"oa-edit-locked",style:{background:oeSent?"#fdecea":"#fff4d6",border:"1px solid "+(oeSent?"#f0997b":"#e6c46a"),borderRadius:6,padding:"8px 10px",fontSize:12,lineHeight:1.5,marginBottom:12,color:oeSent?"#8a2d2d":"#854f0b"}},
+          oeSent ? "This OA was already sent to the client"+(contractRow.oa_issued_on?" ("+fmtDMY(String(contractRow.oa_issued_on).slice(0,10))+")":"")+". A change needs a reason"+(oeMayGive?"":" and an OA edit code from "+oeGiversTxt())+"."
+                 : "This OA is approved. A change needs a reason.",
+          oeApproved ? " The Commercial Terms approval ("+contractRow.commercial_approved_by+") is cleared and Accounts approves again. Accounts, the Sales Head and whoever made the OA get a bell." : "",
+          " The OA PDF shows the new values next time it opens.") : null,
       h("div",{style:{display:"grid",gridTemplateColumns:"1fr 1fr",gap:"0 12px"}},
         choiceField("drawings_required","Drawings"),
         choiceField("qap_conditions","QAP Conditions"),
         fld("inspection_by","Inspection By"),
-        fld("late_delivery","Late Delivery"),
+        fld("late_delivery","Late Delivery (LD)"),
       ),
-      fld("billing_address","Billing Address (defaults from Customer)","textarea"),
-      fld("shipping_address","Shipping Address","textarea"),
-      ("ship_tba" in (contractRow||{})) ? h("label",{style:{display:"flex",gap:6,alignItems:"center",fontSize:12,margin:"-4px 0 10px"}},h("input",{type:"checkbox",checked:!!f.ship_tba,onChange:e=>setF(x=>({...x,ship_tba:e.target.checked}))}),"Customer will advise at despatch") : null,   // 2026-11-08
+      oeLocked ? h("div",{style:{fontSize:11.5,color:colors.muted,margin:"0 0 10px"}},"Billing and shipping addresses are changed in ✎ Edit addresses on the OA (it makes revised DCs) — not here.") : null,
+      oeLocked ? null : fld("billing_address","Billing Address (defaults from Customer)","textarea"),
+      oeLocked ? null : fld("shipping_address","Shipping Address","textarea"),
+      (!oeLocked && "ship_tba" in (contractRow||{})) ? h("label",{style:{display:"flex",gap:6,alignItems:"center",fontSize:12,margin:"-4px 0 10px"}},h("input",{type:"checkbox",checked:!!f.ship_tba,onChange:e=>setF(x=>({...x,ship_tba:e.target.checked}))}),"Customer will advise at despatch") : null,   // 2026-11-08
       // Signatory (24 Aug) — this Order Acceptance's own, separate from the
       // Quote's, deliberately starts blank rather than pre-filled.
       h("div",{style:{display:"grid",gridTemplateColumns:"1fr 1fr",gap:"0 12px"}},
         fld("signatory_name","Signatory Name"),
         fld("signatory_designation","Signatory Designation"),
       ),
+      oeLocked ? h("div",{style:{borderTop:"1px solid "+colors.border,paddingTop:10,marginTop:4}},
+          h("label",{style:{display:"block",fontSize:11,color:colors.muted,marginBottom:3}},"Reason for the change ",h("span",{style:{color:"#c0392b"}},"*")),
+          h("input",{"data-testid":"oa-edit-why",value:oe.why,onChange:e=>setOe(o=>({ ...o, why:e.target.value, msg:"" })),placeholder:"e.g. client's PO amendment no. 2 changed the LD clause",style:{...inputStyle,padding:"7px 9px",width:"100%",marginBottom:8}}),
+          (oeSent && !oeMayGive) ? h("div",{style:{display:"flex",gap:6,alignItems:"center",flexWrap:"wrap",marginBottom:6}},
+              h("label",{style:{fontSize:11,color:colors.muted}},"OA edit code ",h("span",{style:{color:"#c0392b"}},"*")),
+              h("input",{"data-testid":"oa-edit-code",value:oe.code,onChange:e=>setOe(o=>({ ...o, code:e.target.value, msg:"" })),placeholder:"OA edit code",style:{...inputStyle,padding:"5px 8px",width:130}}),
+              h("button",{"data-testid":"oa-edit-ask",onClick:oeAsk,style:btnSmall},"Ask "+((oe.vp||[]).length?"the VP Projects / a Super Admin":"a Super Admin")),
+              h("div",{style:{fontSize:11,color:colors.muted,width:"100%"}},"From "+oeGiversTxt()+". One use, 24 hours, for "+oeCn+" only.")) : null,
+          (oeSent && oeMayGive) ? h("div",{style:{display:"flex",gap:6,alignItems:"center",flexWrap:"wrap",marginBottom:6}},
+              h("span",{style:{fontSize:11.5,color:colors.muted}},"You need no code. Someone else asking?"),
+              h("button",{"data-testid":"oa-edit-give",onClick:oeGiveCode,style:btnSmall},"🔑 Give an OA edit code for "+oeCn),
+              oe.gave ? h("span",{style:{fontSize:12}},"OA edit code: ",h("b",{style:{fontSize:15,letterSpacing:1}},oe.gave)," — one use, 24 hours.") : null) : null,
+          oe.msg ? h("div",{style:{fontSize:12,marginTop:4,color:/^✗/.test(oe.msg)?colors.danger:"#0f6a4c"}},oe.msg) : null) : null,
       h("div",{style:{display:"flex",justifyContent:"flex-end",alignItems:"center",gap:8,marginTop:10}},
         justSaved && h("span",{style:{fontSize:11.5,color:"#1c8c56",fontWeight:600,marginRight:"auto"}},"✓ Saved"),
-        h("button",{onClick:onCancel,disabled:saving||justSaved,style:btnSecondary},"Fill in later"),
-        h("button",{onClick:save,disabled:saving||justSaved,style:{...btnPrimary,opacity:(saving||justSaved)?0.6:1}},saving?"Saving…":(justSaved?"Saved ✓":"Save and open"))
+        h("button",{onClick:onCancel,disabled:saving||justSaved,style:btnSecondary},oeLocked?"Cancel":"Fill in later"),
+        h("button",{"data-testid":"oa-edit-save",onClick:save,disabled:saving||justSaved,style:{...btnPrimary,opacity:(saving||justSaved)?0.6:1}},saving?"Saving…":(justSaved?"Saved ✓":(oeLocked?"Save the change":"Save and open")))
       )
     )
   );
@@ -85224,6 +85299,7 @@ function TaskBoardScreen({ user, onOpenQuote, onStartQuote, openTaskId, onBackTo
   // Move = one patch + moved_by/at/what + a history line.
   const move = async(t, patch, what)=>{
     if(!canEdit(t)){ alert("Only "+t.assignee+", whoever created the task, an approver or an Admin can move it."); return false; }
+    { const r = stgMoveRefusal(t, patch, emps); if(r){ if(Date.now()-STG_REFUSE_AT>4000){ STG_REFUSE_AT = Date.now(); alert(r); } return false; } }   // 2026-12-15T21:30:00Z
     // 2026-11-13T12:00:00Z: an app-made Order Status / step card is not completed by hand — it opens where the work is done
     if(patch && (patch.status==="done" || patch.status==="approval") && t.status!=="done" && t.status!=="approval"){
       const L = await appCardLock(t);
@@ -85648,7 +85724,7 @@ function TaskBoardScreen({ user, onOpenQuote, onStartQuote, openTaskId, onBackTo
       for(const p of to){
         const toPile = p===TASK_PILE;
         const row = { title, assignee:toPile?null:p, department:a.dept||null, due_date:a.due||null, status:"open", created_by:me,
-          labels: a.lnk ? (t.labels||[]) : [], links: a.lnk ? (t.links||[]) : [], checklists: a.chk ? (t.checklists||[]).map(c=>({...c, items:untick(c.items)})) : [],
+          labels: a.lnk ? (t.labels||[]).filter(x=>!/^(STG|INS|PUSH):/.test(String(x))) : [], links: a.lnk ? (t.links||[]) : [], checklists: a.chk ? (t.checklists||[]).map(c=>({...c, items:untick(c.items)})) : [],
           ref: a.lnk ? (t.ref||null) : null, customer: a.lnk ? (t.customer||null) : null, notes: t.notes||null, ...(t.task_type ? { task_type:t.task_type } : {}) };
         const { data, error } = await sb.from("task_tbl").insert(row).select().single();
         if(error){ alert("Could not make the copy"+(to.length>1?" for "+(toPile?"the pile":p):"")+":\n\n"+error.message); continue; }
@@ -87415,7 +87491,8 @@ function TaskDetailModal({ taskId, tasks, emps, labels, me, who, today, defaultD
     setBusy(true);
     const aEmp = emps.find(e=>e.employee_name===d.assignee);   // 123: a person in two departments keeps the card's department
     const department = !d.assignee ? (d.department||defaultDept||null) : (empInDept(aEmp, d.department) ? d.department : (deptOf(d.assignee)||d.department||null));
-    const row = { title:d.title.trim(), assignee:d.assignee||null, department, due_date:d.due_date||null, labels:d.labels, links:d.links, checklists:d.checklists, ref:d.ref||null, customer:d.customer||null, notes:d.notes||null, parent_id:d.parent_id||null, ...(d.task_type?{task_type:d.task_type}:{}) };
+    if(saved && stgAppCard(saved)){ const r = stgMoveRefusal(saved, { assignee:d.assignee||null, department }, emps); if(r){ setBusy(false); alert(r); return; } }   // 2026-12-15T21:30:00Z
+    const row = { title:(saved && stgAppCard(saved)) ? saved.title : d.title.trim(), assignee:d.assignee||null, department, due_date:d.due_date||null, labels:d.labels, links:d.links, checklists:d.checklists, ref:d.ref||null, customer:d.customer||null, notes:d.notes||null, parent_id:d.parent_id||null, ...(d.task_type?{task_type:d.task_type}:{}) };
     if(d.link_kind || (saved && saved.link_kind)){ row.link_kind = d.link_kind||null; row.link_ref = (d.link_kind==="quote"||d.link_kind==="contract") ? String(d.link_ref||"").trim() : null; }   // 239
     // 178: urgent + repeat (sent only when set or changed, so a database without the 178 SQL still saves ordinary cards)
     if(d.urgent || (saved && saved.urgent)) row.urgent = !!d.urgent;
@@ -87735,7 +87812,7 @@ function TaskDetailModal({ taskId, tasks, emps, labels, me, who, today, defaultD
             "🤖 Made by the app — it closes by itself when the work is done in the app. Completing it here opens that screen.") : null,
           (()=>{ const mk = isNew ? null : taskMarkInfo(saved); return mk ? h("div",{"data-testid":"task-marks",style:{fontSize:11.5,fontWeight:700,color:mk.tone,marginBottom:4}}, mk.text) : null; })(),   // 2026-12-10T06:00:00Z
           par ? h("div",{style:{fontSize:11,color:colors.mutedLight}},"Sub-task of ",h("a",{href:"#",onClick:e=>{e.preventDefault();onOpen(par.id);}},par.title)) : null,
-          h("input",{value:d.title,disabled:!editable,placeholder:"What needs doing",onChange:e=>set({title:e.target.value}),style:{width:"100%",fontSize:16,fontWeight:700,border:"1px solid "+(isNew?colors.border:"transparent"),borderRadius:5,padding:"5px 6px"}})),
+          h("input",{value:d.title,disabled:!editable || (!!saved && stgAppCard(saved)),title:(!!saved && stgAppCard(saved)) ? "\ud83d\udd12 The app made this card \u2014 its title can\u2019t be changed. To give someone else work on it, press \u29c9 Copy." : undefined,placeholder:"What needs doing",onChange:e=>set({title:e.target.value}),style:{width:"100%",fontSize:16,fontWeight:700,border:"1px solid "+(isNew?colors.border:"transparent"),borderRadius:5,padding:"5px 6px"}})),
         isNew ? null : h("span",{style:{fontSize:10.5,fontWeight:700,color:"#fff",background:stObj.color,borderRadius:9,padding:"3px 9px",whiteSpace:"nowrap",marginTop:6}},stObj.label),
         (!isNew && saved && saved.proc_plan_id && onOpenGantt) ? h("button",{onClick:()=>{ if(dirty && !confirm("Leave without saving your changes?")) return; onClose(); onOpenGantt({ contract:saved.ref||"", form:saved.parent_id?(saved.proc_form||""):"", taskId:saved.id }); },
           title:"Open this contract's Procurement Gantt"+(saved.parent_id?" at the "+(saved.proc_form||"Contract-wide steps")+" row":""),style:{...btnSmall,fontWeight:700,color:"#0f7a5c",borderColor:"#0f7a5c"}},"Open Gantt") : null,   // 147
@@ -90000,6 +90077,18 @@ function stgKeyOf(t){
   const s = L.find(x=>x.startsWith("STG:")); if(s) return STG_LISTS[s.slice(4)] ? s.slice(4) : null;
   if(!L.includes("Order Status")) return null; const title = String(t.title||"");
   for(const [re,k] of STG_TITLE_RE) if(re.test(title)) return k; return null; }
+// 2026-12-15T21:30:00Z: an app-made stage card keeps its title and stays in its post's department; anyone else gets a ⧉ Copy
+function stgAppCard(t){ return !!t && !t.parent_id && stgLabels(t).some(x=>/^(STG|INS):/.test(x)); }
+function stgMoveRefusal(t, patch, emps){
+  if(!stgAppCard(t) || !patch || !(("assignee" in patch) || ("department" in patch))) return ""; const home = String(t.department||"").trim(); if(!home) return "";
+  if((patch.assignee||null)===(taskIsPile(t)?null:t.assignee) && String(("department" in patch)?patch.department||"":home).trim()===home) return "";   // nothing moves
+  const toWho = ("assignee" in patch) ? (patch.assignee||null) : (taskIsPile(t) ? null : t.assignee);
+  const toDept = ("department" in patch) ? String(patch.department||"").trim() : home;
+  const ok = toWho ? empInDept((emps||[]).find(x=>x.employee_name===toWho), home) : toDept===home;
+  if(ok) return "";
+  return "\u201c"+(t.title||"This card")+"\u201d is a card the app made for the "+home+" department. It can go only to someone in "+home+" (or the "+home+" Unassigned pile).\n\n"+
+    "If "+(toWho||"the "+toDept+" department")+" needs to do something on it, press \u29c9 Copy on the card and send them a copy \u2014 the original stays with "+home+"."; }
+let STG_REFUSE_AT = 0;
 const stgIsPush = (t)=> !!t && !t.parent_id && t.status!=="done" && stgLabels(t).some(x=>x.startsWith("PUSH:"));
 const stgChips = (L)=> (Array.isArray(L)?L:[]).filter(x=>!/^(STG|PUSH):/.test(String(x)));
 const STG_ME = new Map();
