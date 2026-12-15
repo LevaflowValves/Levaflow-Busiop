@@ -77,7 +77,7 @@ td:hover > .hoverPeekPop { display:block; }
 // sessionStorage guard prevents a reload loop if version.txt is ever
 // missing, unreachable, or the network is offline.
 (function(){
-  var APP_BUILD_VERSION = "2026-12-15T21:30:00Z";
+  var APP_BUILD_VERSION = "2026-12-15T22:30:00Z";
   // Published so the app can read it — issue reports record the build they
   // were raised on, which answers a good share of them outright. ONE source:
   // declaring a second copy in the app script would drift on the first build
@@ -4039,6 +4039,63 @@ async function driveRevPath(ctx){
   if(!map || !map.id) return { needPick:true, client, rel };
   return { baseId:map.id, rel, client, display:[map.path, rel].filter(Boolean).join("/") };
 }
+// ===== 2026-12-15T22:30:00Z (Ramesh #45): CRS — Comment Resolution Sheet. Mandatory on an In with comments (Code 2 / 3);
+// the order's CRS template is asked once per order: the client's own (kept), else the app's own template.
+const CRS_SQL = "structure_crs_2026-12-15.sql";
+function docNeedsCrs(dir, status, noDoc){ return dir==="In" && !noDoc && ["2","2h","3"].includes(docCodeOf(status)); }
+function crsAppTemplate({ client, order, docNumber, title, rev }){
+  const aoa = [[COMPANY_NAME],["COMMENT RESOLUTION SHEET"],[],["Client",client||""],["Order",order||""],["Document No",docNumber||""],["Document",title||""],["Revision","Rev "+(Number(rev)||0)],["Client comments received on",""],["Our reply on",""],[],
+    ["Sl No","Page / Section / Clause","Client comment","Our reply / action taken","Status (Open / Closed)","Remarks"]];
+  for(let i=1;i<=30;i++) aoa.push([i,"","","","",""]);
+  aoa.push([],["Prepared by","","","Checked by","",""]);
+  const ws = XLSX.utils.aoa_to_sheet(aoa); ws["!cols"] = [{wch:7},{wch:24},{wch:55},{wch:55},{wch:18},{wch:24}];
+  ws["!merges"] = [{s:{r:0,c:0},e:{r:0,c:5}},{s:{r:1,c:0},e:{r:1,c:5}}];
+  const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, ws, "CRS");
+  XLSX.writeFile(wb, driveCleanName("CRS "+(docNumber||order||"")+" Rev"+(Number(rev)||0))+".xlsx"); }
+function CrsTemplateButton({ entType, entityRef, user, doc, rev }){
+  const [s,setS] = useState(null);   // null | { step:"load"|"ask"|"give"|"busy", id, msg, link }
+  const isCt = entType==="contract";
+  const appT = async()=>{ let client = ""; try{ client = await driveClientName(entType, entityRef); }catch(e){}
+    crsAppTemplate({ client, order:entityRef, docNumber:doc && doc.doc_number, title:doc && doc.category, rev }); };
+  const remember = async(id, val)=>{ const { error } = await sb.from("sale_order_tbl").update({ crs_template:val, crs_template_by:user?.username||"unknown", crs_template_at:new Date().toISOString() }).eq("id",id);
+    if(error) throw new Error(/crs_template/.test(error.message||"") ? "Run "+CRS_SQL+" first (both companies)." : error.message);
+    try{ await logAudit("UPDATE","sale_order_tbl",entityRef,"CRS template for "+entityRef+": "+(val==="APP"?"the app's own template (the client gave none)":"the client's template "+val), user?.username||"unknown", null, null); }catch(e){} };
+  const open = async()=>{
+    if(!isCt){ await appT(); setS({ step:"done", msg:"✓ The app's CRS template is downloaded — fill it and attach it." }); return; }
+    setS({ step:"load" });
+    const { data, error } = await sb.from("sale_order_tbl").select("id,crs_template").eq("contract_number",entityRef).limit(1).maybeSingle();
+    if(error){ setS({ step:"done", msg:"✗ "+(/crs_template/.test(error.message||"") ? "Run "+CRS_SQL+" first (both companies)." : error.message) }); return; }
+    if(!data){ await appT(); setS({ step:"done", msg:"✓ The app's CRS template is downloaded." }); return; }
+    const t = data.crs_template;
+    if(!t){ setS({ step:"ask", id:data.id }); return; }
+    if(t==="APP"){ await appT(); setS({ step:"done", msg:"✓ The app's CRS template is downloaded (order "+entityRef+" uses the app's template)." }); return; }
+    setS({ step:"done", msg:"✓ Opened the client's CRS template for "+entityRef+"." });
+    if(driveIsMsLink(t)) driveOpenItem(null, t); else window.open(t,"_blank"); };
+  const giveFile = async(file)=>{ if(!file) return; setS(x=>({ ...x, step:"busy", msg:"Saving the client's template to the Drive…" }));
+    try{ const client = await driveClientName(entType, entityRef); const map = (await driveClientsLoad())[driveClientKey(client)];
+      if(!map || !map.id){ setS(x=>({ ...x, step:"give", msg:"✗ "+(client||"This client")+"'s Drive folder isn't chosen yet. Save any document of "+entityRef+" to the Drive first, then come back." })); return; }
+      const r = await driveUpload(file, { folderId:map.id, path:"Contract/"+driveCleanName(entityRef)+"/CRS template", name:"CRS template "+entityRef+" "+String(file.name||"").replace(/^.*[\\/]/,""), note:"CRS template "+entityRef });
+      if(!r.ok){ setS(x=>({ ...x, step:"give", msg:"✗ "+r.why })); return; }
+      await remember(s.id, r.item.webUrl); setS({ step:"done", msg:"✓ The client's CRS template is kept for "+entityRef+" — everyone gets it from here from now on." });
+    }catch(e){ setS(x=>({ ...x, step:"give", msg:"✗ "+(e.message||e) })); } };
+  const giveLink = async()=>{ const l = String(s.link||"").trim(); if(!/^https?:\/\//i.test(l)){ setS(x=>({ ...x, msg:"✗ Paste the link of the client's template (it starts with https://)." })); return; }
+    try{ await remember(s.id, l); setS({ step:"done", msg:"✓ The client's CRS template is kept for "+entityRef+"." }); }catch(e){ setS(x=>({ ...x, msg:"✗ "+(e.message||e) })); } };
+  const useApp = async()=>{ try{ await remember(s.id, "APP"); await appT(); setS({ step:"done", msg:"✓ The app's CRS template is downloaded and kept as "+entityRef+"'s template." }); }catch(e){ setS(x=>({ ...x, msg:"✗ "+(e.message||e) })); } };
+  const box = { marginTop:6, background:"#fff6dc", border:"1px solid #e6c46a", borderRadius:6, padding:"7px 9px", fontSize:12 };
+  return h("div",{ style:{ marginTop:5 } },
+    h("button",{ type:"button", "data-testid":"crs-template", onClick:open, disabled:!!s && (s.step==="load"||s.step==="busy"), style:{ ...btnSmall, fontSize:11 } }, s && s.step==="load" ? "Checking…" : "⬇ CRS template for this order"),
+    s && s.step==="ask" ? h("div",{ style:box, "data-testid":"crs-ask" },
+        h("b",null,"Did the client give a CRS template for order "+entityRef+"?"), h("div",{ style:{ fontSize:11, color:colors.muted, margin:"2px 0 6px" } },"Asked only once for this order — the answer is kept for every document of "+entityRef+"."),
+        h("button",{ type:"button", "data-testid":"crs-ask-yes", onClick:()=>setS(x=>({ ...x, step:"give", msg:"" })), style:{ ...btnSmall, fontWeight:700, marginRight:6 } },"Yes — I'll give it"),
+        h("button",{ type:"button", "data-testid":"crs-ask-no", onClick:useApp, style:btnSmall },"No — use the app's template")) : null,
+    s && (s.step==="give"||s.step==="busy") ? h("div",{ style:box },
+        h("div",{ style:{ marginBottom:4 } },"The client's CRS template for "+entityRef+":"),
+        driveOn(DRIVE.st)
+          ? h("label",{ style:{ ...btnSmall, cursor:"pointer", display:"inline-block" } },"💾 Pick the template file", h("input",{ type:"file", "data-testid":"crs-give-file", style:{ display:"none" }, disabled:s.step==="busy", onChange:e=>{ const f = e.target.files && e.target.files[0]; e.target.value = ""; giveFile(f); } }))
+          : h("div",{ style:{ display:"flex", gap:6 } }, h("input",{ value:s.link||"", onChange:e=>setS(x=>({ ...x, link:e.target.value, msg:"" })), placeholder:"Drive link of the client's template", style:{ ...inputStyle, padding:"4px 8px", flex:1 } }), h("button",{ type:"button", onClick:giveLink, style:btnSmall },"Save")),
+        h("button",{ type:"button", onClick:()=>setS(x=>({ ...x, step:"ask", msg:"" })), style:{ ...btnSmall, marginLeft:6 } },"Back")) : null,
+    s && s.msg ? h("div",{ style:{ fontSize:11.5, marginTop:4, color:/^✗/.test(s.msg)?colors.danger:"#0f6a4c" } }, s.msg) : null);
+}
 // ---- upload: the server opens an upload session, the browser sends the bytes straight to Microsoft in pieces ----
 async function driveUpload(file, where, onPct){
   const name = driveCleanName(where.name || file.name || "file");
@@ -4319,6 +4376,8 @@ function DriveWindow({ user, startPath, startId, mode, saveFile, saveName, onSav
 function DriveSaveField({ ctx, value, onChange, fallback, user }){
   const [st,setSt] = useState(DRIVE.st); const [busy,setBusy] = useState(""); const [err,setErr] = useState(""); const [pick,setPick] = useState(null); const [saved,setSaved] = useState(null);
   const [cpick,setCpick] = useState(null);   // 2026-12-10T10:00:00Z: first save for a customer — which folder is theirs?
+  const [mp,setMp] = useState(null);   // 2026-12-15T22:30:00Z (#45): several files picked — { files, main, crs }
+  const [more,setMore] = useState([]);   // the other files saved with the main one
   useEffect(()=>{ let live = true; driveStatus().then(s=>{ if(live) setSt(s); }); return ()=>{ live = false; }; },[]);
   if(!st) return h("div",{ style:{ fontSize:11.5, color:colors.muted } },"Checking the Drive…");
   const isPo = ctx.entType==="purchase_order";
@@ -4330,7 +4389,7 @@ function DriveSaveField({ ctx, value, onChange, fallback, user }){
     const p = await driveRevPath(ctx);
     if(p.err){ setErr(p.err); return; }
     if(p.needPick){ setCpick({ file, client:p.client }); return; }
-    const nm = driveCleanName((ctx.docNumber ? ctx.docNumber+" " : "")+"Rev"+(Number(ctx.rev)||0)+"-"+ctx.dir+" "+file.name.replace(/^.*[\\/]/,""));
+    const nm = driveCleanName((ctx.docNumber ? ctx.docNumber+" " : "")+"Rev"+(Number(ctx.rev)||0)+"-"+ctx.dir+(ctx.crs?" CRS":"")+" "+file.name.replace(/^.*[\\/]/,""));
     if(!confirm("Save to the Drive:\n\n"+p.display.split("/").join(" › ")+"\n\nas  "+nm+"\n\n(Missing folders are made with the right names.)")) return;
     setBusy("Making folders and saving…");
     const r = await driveUpload(file, { folderId:p.baseId, path:p.rel, name:nm, note:(ctx.docNumber||"")+" Rev"+ctx.rev+"-"+ctx.dir }, x=>setBusy("Saving — "+x+"%"));
@@ -4338,6 +4397,33 @@ function DriveSaveField({ ctx, value, onChange, fallback, user }){
     if(!r.ok){ setErr(r.why); return; }
     setSaved(r.item); onChange(r.item.webUrl);
   };
+  // 2026-12-15T22:30:00Z (#45): several files at once — all into the same Rev folder; one is the main document, one may be the CRS
+  const chooseMany = async(list)=>{
+    setErr(""); const files = Array.from(list||[]); if(!files.length) return;
+    if(files.length===1 || !ctx.multi || isPo) return choose(files[0]);
+    const crsI = files.findIndex(f=>/\bcrs\b|comment\s*resolution/i.test(f.name||""));
+    const mainI = files.findIndex((f,i)=>i!==crsI);
+    setMp({ files, main:mainI<0?0:mainI, crs:crsI }); };
+  const uploadMany = async()=>{
+    const m = mp; if(!m) return;
+    if(m.crs===m.main){ setErr("The main document and the CRS can't be the same file."); return; }
+    const p = await driveRevPath(ctx);
+    if(p.err){ setErr(p.err); return; }
+    if(p.needPick){ setCpick({ many:true, client:p.client }); return; }
+    const base = (ctx.docNumber ? ctx.docNumber+" " : "")+"Rev"+(Number(ctx.rev)||0)+"-"+ctx.dir;
+    const nameOf = (f,i)=> driveCleanName(base+(i===m.crs?" CRS":"")+" "+String(f.name||"").replace(/^.*[\\/]/,""));
+    if(!confirm("Save "+m.files.length+" files to the Drive:\n\n"+p.display.split("/").join(" › ")+"\n\n"+m.files.map((f,i)=>"• "+nameOf(f,i)+(i===m.main?"   ← main document":i===m.crs?"   ← CRS":"")).join("\n")+"\n\n(Missing folders are made with the right names.)")) return;
+    const done = [];
+    for(let i=0;i<m.files.length;i++){ const f = m.files[i];
+      setBusy("Saving "+(i+1)+" of "+m.files.length+" — "+f.name);
+      const r = await driveUpload(f, { folderId:p.baseId, path:p.rel, name:nameOf(f,i), note:(ctx.docNumber||"")+" Rev"+ctx.rev+"-"+ctx.dir }, x=>setBusy("Saving "+(i+1)+" of "+m.files.length+" — "+x+"%"));
+      if(!r.ok){ setBusy(""); setErr("✗ "+f.name+": "+r.why+(done.length?" ("+done.length+" saved before it — they are in the folder; pick the rest again)":"")); return; }
+      done.push({ i, item:r.item }); }
+    setBusy(""); setMp(null);
+    const mainIt = (done.find(x=>x.i===m.main)||{}).item; const crsIt = (done.find(x=>x.i===m.crs)||{}).item;
+    setMore(done.filter(x=>x.i!==m.main).map(x=>({ ...x.item, crs:x.i===m.crs })));
+    if(mainIt){ setSaved(mainIt); onChange(mainIt.webUrl); }
+    if(crsIt && ctx.onCrs) ctx.onCrs(crsIt.webUrl); };
   return h("div",null,
     value && driveIsMsLink(value) ? h("div",{ style:{ display:"flex", gap:6, alignItems:"center", fontSize:12, padding:"5px 8px", background:"#e5f3ea", borderRadius:6 } },
         h("span",{ style:{ flex:1, overflow:"hidden", textOverflow:"ellipsis", whiteSpace:"nowrap" } },"✓ In the Drive"+(saved?": "+[saved.path, saved.name].filter(Boolean).join(" › "):"")),
@@ -4345,11 +4431,23 @@ function DriveSaveField({ ctx, value, onChange, fallback, user }){
         h("button",{ type:"button", onClick:()=>{ setSaved(null); onChange(""); }, style:btnSmall },"Change")) :
       h("div",{ style:{ display:"flex", gap:6, alignItems:"center", flexWrap:"wrap" } },
         h("label",{ style:{ ...btnPrimary, cursor:ready||isPo?"pointer":"not-allowed", opacity:ready||isPo?1:0.5, padding:"6px 12px", fontSize:12.5 }, title:ready||isPo?"Pick the file — it is saved straight into its Rev folder":"Tick Out or In first" },
-          "💾 Save to Drive", h("input",{ type:"file", disabled:!(ready||isPo), style:{ display:"none" }, onChange:e=>{ const f = e.target.files && e.target.files[0]; e.target.value = ""; choose(f); } })),
+          ctx.multi ? "💾 Save to Drive (one or more files)" : "💾 Save to Drive", h("input",{ type:"file", multiple:!!ctx.multi, disabled:!(ready||isPo), style:{ display:"none" }, onChange:e=>{ const fs = Array.from(e.target.files||[]); e.target.value = ""; if(ctx.multi) chooseMany(fs); else choose(fs[0]); } })),
         busy ? h("span",{ style:{ fontSize:12, color:"#0c447c" } },"⏳ "+busy) : h("span",{ style:{ fontSize:11, color:colors.muted } }, isPo ? "you pick the folder" : ready ? "goes to Rev"+(Number(ctx.rev)||0)+"-"+ctx.dir : "tick Out or In first")),
+    more.length ? h("div",{ style:{ fontSize:11, color:"#0f6a4c", marginTop:3 } },"Also saved in the same folder: "+more.map(x=>(x.crs?"[CRS] ":"")+x.name).join(", ")) : null,
+    mp ? h("div",{ "data-testid":"drive-multi", style:{ marginTop:6, border:"1px solid #b5d4f4", background:"#f2f8fe", borderRadius:6, padding:"7px 9px", fontSize:12 } },
+        h("div",{ style:{ fontWeight:700, marginBottom:4 } }, mp.files.length+" files — tick the main document, and the CRS if there is one"),
+        h("table",{ style:{ borderCollapse:"collapse", width:"100%" } },
+          h("thead",null,h("tr",null,h("th",{ style:{ textAlign:"left", fontSize:11 } },"File"),h("th",{ style:{ fontSize:11 } },"Main"),h("th",{ style:{ fontSize:11 } },"CRS"))),
+          h("tbody",null, mp.files.map((f,i)=>h("tr",{ key:i },
+            h("td",{ style:{ padding:"2px 4px", wordBreak:"break-all" } }, f.name),
+            h("td",{ style:{ textAlign:"center" } }, h("input",{ type:"radio", name:"dsf-main", checked:mp.main===i, onChange:()=>setMp(x=>({ ...x, main:i, crs:x.crs===i?-1:x.crs })) })),
+            h("td",{ style:{ textAlign:"center" } }, h("input",{ type:"checkbox", checked:mp.crs===i, disabled:mp.main===i, onChange:e=>setMp(x=>({ ...x, crs:e.target.checked?i:-1 })) })))))),
+        h("div",{ style:{ display:"flex", gap:6, marginTop:6 } },
+          h("button",{ type:"button", "data-testid":"drive-multi-save", disabled:!!busy, onClick:uploadMany, style:{ ...btnPrimary, padding:"5px 12px", fontSize:12 } },"Save all "+mp.files.length+" to the Drive"),
+          h("button",{ type:"button", disabled:!!busy, onClick:()=>setMp(null), style:btnSmall },"Cancel"))) : null,
     err ? h(DriveMsg,{ tone:"bad" }, err) : null,
     pick ? h(DriveWindow,{ user, mode:"save", saveFile:pick.file, saveName:pick.file.name, onClose:()=>setPick(null), onSaved:it=>{ setPick(null); setSaved(it); onChange(it.webUrl); } }) : null,
-    cpick ? h(DriveClientPick,{ user, client:cpick.client, onClose:()=>setCpick(null), onPicked:()=>{ const f = cpick.file; setCpick(null); choose(f); } }) : null);
+    cpick ? h(DriveClientPick,{ user, client:cpick.client, onClose:()=>setCpick(null), onPicked:()=>{ const c = cpick; setCpick(null); if(c.many) uploadMany(); else choose(c.file); } }) : null);
 }
 
 // ---------- first save for a customer: which folder in Clients is theirs? (asked once, then remembered) ----------
@@ -16024,7 +16122,7 @@ function DocumentsBox({ mode, entityRef, user, isAdminOrAbove, withMandatoryAuth
   };
 
   // ---- document tab: next entry pre-filled, status, Out/In fix, flags, notes ----
-  const blankNx = { dir:"", status:"", link:"", file:null, what:"", notes:"", fulfil:"", extra:null, reason:"", date:"", shot:null };   // 2026-12-15T17:00:00Z
+  const blankNx = { dir:"", status:"", link:"", file:null, what:"", notes:"", fulfil:"", extra:null, reason:"", date:"", shot:null, crs:"" };   // 2026-12-15T17:00:00Z
   const [nx,setNx] = useState(blankNx);
   const [override,setOverride] = useState(null);   // {rev} once a Super Admin has unlocked the sequence
   // 149: the trail is the record. Quote: entries editable while the quote is in Draft; Order Acceptance: until the next entry
@@ -16102,6 +16200,7 @@ function DocumentsBox({ mode, entityRef, user, isAdminOrAbove, withMandatoryAuth
         : "The link is in an OUT folder (what we sent), but this entry is In.\n\nLink the client's returned file from the IN folder."); return; } }
     if(!String(nx.what).trim()){ alert("Say what changed in this entry."); return; }
     if(!String(nx.notes).trim()){ alert("Notes is required for this entry too."); return; }
+    if(docNeedsCrs(nx.dir, nx.status, nx.noDoc) && !String(nx.crs||"").trim()){ alert("“"+nx.status+"” means the client has comments — attach the CRS (Comment Resolution Sheet).\n\nIf the client sent one, save it with the document (tick it as CRS) or in the CRS box. If not, press “⬇ CRS template for this order”, fill it and attach it."); return; }   // 2026-12-15T22:30:00Z (#45)
     setBusy(true);
     try{
       let path = await uploadDocFile(entityRef, nx.file);
@@ -16112,8 +16211,8 @@ function DocumentsBox({ mode, entityRef, user, isAdminOrAbove, withMandatoryAuth
         document_id:d.id, doc_number:d.doc_number, rev_number:rev, direction:nx.dir, status:nx.status,
         link:nx.noDoc ? "" : String(nx.link).trim(), file_path:path, lives_in_supabase:!!path, reason:xtra+String(nx.what).trim(),
         notes:(nx.noDoc ? "Reply by phone / email — screenshot attached. " : "")+String(nx.notes).trim(), changed_by:user?.username||"unknown",
-        changed_at: dt===todayD ? new Date().toISOString() : dt+"T12:00:00" });
-      if(error) throw error;
+        changed_at: dt===todayD ? new Date().toISOString() : dt+"T12:00:00", ...(String(nx.crs||"").trim() ? { crs_link:String(nx.crs).trim() } : {}) });
+      if(error){ if(/crs_link/.test(error.message||"")) throw new Error("Run "+CRS_SQL+" first (both companies) — the CRS can't be kept yet."); throw error; }
       if(nx.fulfil) await sb.from("document_requests_tbl").update({fulfilled_document_id:d.id}).eq("id",nx.fulfil);
       await logAudit("UPDATE","universal_documents_tbl",entityRef,"New entry on "+d.doc_number+" — Rev"+rev+"-"+nx.dir+(sfx?"-"+sfx:"")+": "+xtra+String(nx.what).trim(),user?.username||"unknown",null,null);
       if(sfx && sfx>="C"){ try{ await loadPostPeople(); await notifyPeople(docCtlPeople(), "📄 "+d.doc_number+" ("+entityRef+"): Rev "+rev+" "+nx.dir+"-"+sfx+" — the "+(sfx==="C"?"3rd":(sfx.charCodeAt(0)-64)+"th")+" additional set of "+(nx.dir==="In"?"client comments":"our corrections")+" on this revision. Reason: "+String(nx.reason).trim(), "docs", { kind:"open", open:{ tab:"doc_control" } }); }catch(e){} }
@@ -16135,7 +16234,7 @@ function DocumentsBox({ mode, entityRef, user, isAdminOrAbove, withMandatoryAuth
   // 149: Edit an entry — link, Out / In, what changed, notes, PDF; a reason is required; the change is kept on the row.
   const openEdit = async(d, row)=>{
     if(rowLocked(d,row)){ const ok = await unlockDoc(d); if(!ok) return; }
-    setEd({ row, d, dir:row.direction||"", link:row.link||"", what:row.reason||row.what_changed||"", notes:row.notes||"", file:null, why:"" });
+    setEd({ row, d, dir:row.direction||"", link:row.link||"", what:row.reason||row.what_changed||"", notes:row.notes||"", file:null, why:"", crs:row.crs_link||"" });
   };
   const saveEdit = async()=>{
     const e = ed; if(!e) return; const row = e.row, d = e.d;
@@ -16146,6 +16245,7 @@ function DocumentsBox({ mode, entityRef, user, isAdminOrAbove, withMandatoryAuth
     if(e.dir && e.dir!==(row.direction||"")){ patch.direction = e.dir; changes.push("Out/In "+(row.direction||"—")+" → "+e.dir); }
     if(String(e.what).trim()!==String(row.reason||row.what_changed||"")){ patch.reason = String(e.what).trim(); changes.push("what changed"); }
     if(String(e.notes).trim()!==String(row.notes||"")){ patch.notes = String(e.notes).trim(); changes.push("notes"); }
+    if(String(e.crs||"").trim()!==String(row.crs_link||"")){ patch.crs_link = String(e.crs||"").trim()||null; changes.push("CRS "+(row.crs_link?"replaced":"added")); }   // 2026-12-15T22:30:00Z (#45)
     const breaksSeq = !!patch.direction && (d.revisions||[]).length>1;
     if(breaksSeq && unlockedDoc!==d.id){
       if(user?.role!=="super_admin"){ alert("Changing Out / In on a document with more than one entry breaks the Out / In sequence — only a Super Admin can do it."); return; }
@@ -16436,7 +16536,9 @@ function DocumentsBox({ mode, entityRef, user, isAdminOrAbove, withMandatoryAuth
                 (Array.isArray(x.edited_log)?x.edited_log:[]).map((g,j)=>h("div",{key:j,style:{color:"#854f0b",fontSize:10.5}},"\u270e "+String(g.at||"").slice(0,10)+" "+(g.by||"")+": "+(g.changes||[]).join("; ")+" — "+(g.why||"")+(g.unlocked?" (unlocked with a Deletion code)":"")))),
               h("td",{style:{...cell,whiteSpace:"nowrap"}},
                 x.link ? (driveIsMsLink(x.link) ? h("button",{onClick:()=>driveOpenItem(null, x.link),style:{border:"none",background:"none",padding:0,color:"#0c447c",textDecoration:"underline",cursor:"pointer",fontSize:11}},"Open") : h("a",{href:x.link,target:"_blank",rel:"noreferrer",style:{color:"#0c447c",fontSize:11}},"Open link")) : h("span",{style:{color:colors.mutedLight}},/^No document received/.test(x.notes||"") ? "no document (by email/phone)" : "no link"),
-                x.lives_in_supabase && x.file_path ? h("button",{onClick:()=>viewFile(x),style:{marginLeft:8,border:"none",background:"none",padding:0,color:"#0c447c",textDecoration:"underline",cursor:"pointer",fontSize:11}},"View file") : null),
+                x.lives_in_supabase && x.file_path ? h("button",{onClick:()=>viewFile(x),style:{marginLeft:8,border:"none",background:"none",padding:0,color:"#0c447c",textDecoration:"underline",cursor:"pointer",fontSize:11}},"View file") : null,
+                x.crs_link ? h("button",{"data-testid":"doc-crs-open",onClick:()=>{ if(driveIsMsLink(x.crs_link)) driveOpenItem(null, x.crs_link); else window.open(x.crs_link,"_blank"); },title:"Comment Resolution Sheet",style:{marginLeft:8,border:"1px solid #d6c8ef",background:"#f3eefb",borderRadius:8,padding:"0 6px",color:"#5b3f8f",cursor:"pointer",fontSize:10.5,fontWeight:700}},"CRS")
+                  : (x.direction==="In" && docNeedsCrs("In", x.status, /^No document received|^Reply by phone/.test(x.notes||"")) ? h("span",{title:"No CRS attached — Edit this entry to add it",style:{marginLeft:8,color:"#a3312a",fontSize:10.5}},"no CRS") : null)),
               h("td",{style:{...cell,whiteSpace:"nowrap"}}, rowLocked(d,x)
                 ? h("button",{onClick:()=>openEdit(d,x),title:"Locked — "+lockWhy(d),style:{...btnSmall,fontSize:10.5,padding:"2px 8px",color:colors.muted}},"\ud83d\udd12 Locked")
                 : h("button",{onClick:()=>openEdit(d,x),style:{...btnSmall,fontSize:10.5,padding:"2px 8px",color:"#1f5c40",borderColor:"#1f5c40"}},"Edit"),
@@ -16475,8 +16577,12 @@ function DocumentsBox({ mode, entityRef, user, isAdminOrAbove, withMandatoryAuth
         twoCol(
           h("div",null, lbl(nx.noDoc ? "Screenshot of the call log / WhatsApp / email" : IS_LEVAFLOW_SITE ? "Drive link" : "Document file",true), nx.noDoc
             ? h("input",{type:"file","data-testid":"nx-proof",accept:"image/*,application/pdf",onChange:e=>{ const f=e.target.files[0]||null; setNx(x=>({...x,shot:f})); },style:{fontSize:12}})
-            : linkInput(nx.link, v=>setNx(x=>({...x,link:v})), { category:d.category, slNo:d.item_sl_no, rev, dir:nx.dir, docNumber:d.doc_number }),
+            : linkInput(nx.link, v=>setNx(x=>({...x,link:v})), { category:d.category, slNo:d.item_sl_no, rev, dir:nx.dir, docNumber:d.doc_number, multi:true, onCrs:v=>setNx(x=>({...x,crs:v})) }),
             nx.dir==="In" ? h("label",{style:{display:"flex",gap:6,alignItems:"center",fontSize:11.5,marginTop:5,color:colors.muted}},h("input",{type:"checkbox","data-testid":"nx-nodoc",checked:!!nx.noDoc,onChange:e=>setNx(x=>({...x,noDoc:e.target.checked,noDocWhy:""}))}),"Reply came by phone or email — no document (screenshot + note needed)") : null)),
+        (nx.dir && !nx.noDoc) ? h("div",{"data-testid":"nx-crs",style:{marginTop:8}},   // 2026-12-15T22:30:00Z (#45)
+          lbl("CRS — Comment Resolution Sheet"+(docNeedsCrs(nx.dir, nx.status, nx.noDoc)?"":" (optional)"), docNeedsCrs(nx.dir, nx.status, nx.noDoc)),
+          linkInput(nx.crs, v=>setNx(x=>({...x,crs:v})), { category:d.category, slNo:d.item_sl_no, rev, dir:nx.dir, docNumber:d.doc_number, crs:true }),
+          h(CrsTemplateButton,{ entType, entityRef, user, doc:d, rev })) : null,
         twoCol(
           h("div",null, lbl("What changed",true), h("input",{value:nx.what,onChange:e=>setNx(x=>({...x,what:e.target.value})),placeholder:"e.g. Updated nozzle orientation",style:fld})),
           h("div",null, lbl(nx.noDoc?"Note: who said what, and when":"Notes",true), h("input",{value:nx.notes,onChange:e=>setNx(x=>({...x,notes:e.target.value})),placeholder:nx.noDoc?"e.g. Mr X (client QA) gave Code 2 on phone, 10:30 on 14-12":"",style:fld}))),
@@ -16543,6 +16649,7 @@ function DocumentsBox({ mode, entityRef, user, isAdminOrAbove, withMandatoryAuth
           twoCol(
             h("div",null, lbl("What changed"), h("input",{value:ed.what,onChange:e=>{ const v=e.target.value; setEd(x=>({...x,what:v})); },style:fld})),
             h("div",null, lbl("Notes"), h("input",{value:ed.notes,onChange:e=>{ const v=e.target.value; setEd(x=>({...x,notes:v})); },style:fld}))),
+          h("div",{style:{marginTop:6}}, lbl("CRS — Comment Resolution Sheet"), linkInput(ed.crs, v=>setEd(x=>({...x,crs:v})), { category:ed.d.category, slNo:ed.d.item_sl_no, rev:ed.row.rev_number, dir:ed.dir||ed.row.direction, docNumber:ed.d.doc_number, crs:true }), h(CrsTemplateButton,{ entType, entityRef, user, doc:ed.d, rev:ed.row.rev_number })),
           lbl("Replace the PDF (optional)"), fileInput(f=>setEd(x=>({...x,file:f}))),
           lbl("Reason for the edit",true), h("input",{value:ed.why,onChange:e=>{ const v=e.target.value; setEd(x=>({...x,why:v})); },placeholder:"e.g. Wrong link pasted",style:fld}),
           h("div",{style:{display:"flex",justifyContent:"flex-end",gap:8,marginTop:14}},
