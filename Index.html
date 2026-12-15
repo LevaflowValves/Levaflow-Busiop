@@ -77,7 +77,7 @@ td:hover > .hoverPeekPop { display:block; }
 // sessionStorage guard prevents a reload loop if version.txt is ever
 // missing, unreachable, or the network is offline.
 (function(){
-  var APP_BUILD_VERSION = "2026-12-15T14:30:00Z";
+  var APP_BUILD_VERSION = "2026-12-15T16:00:00Z";
   // Published so the app can read it — issue reports record the build they
   // were raised on, which answers a good share of them outright. ONE source:
   // declaring a second copy in the app script would drift on the first build
@@ -17227,7 +17227,7 @@ async function oafDocCounts(cn){
     let hist = []; if(docs.length){ const hR = await sb.from("universal_document_history_tbl").select("*").in("document_id",docs.map(d=>d.id)); hist = hR.data||[]; }
     const ids = new Set(docs.map(d=>String(d.id)));
     docs.forEach(d=>{
-      const revs = hist.filter(r=>String(r.document_id)===String(d.id)).sort((x,y)=>(Number(x.rev_number)||0)-(Number(y.rev_number)||0) || String(x.changed_at||"").localeCompare(String(y.changed_at||"")) || (Number(x.id)||0)-(Number(y.id)||0));
+      const revs = hist.filter(r=>String(r.document_id)===String(d.id)).sort((x,y)=>docRevCmp(x,y));
       const last = revs[revs.length-1]||null; const status = last ? (last.status||"") : ""; const st = stBy[status];
       if(last && docSkips(st)){ out.confirm++; return; }
       const req0 = reqs.find(r=>String(r.fulfilled_document_id)===String(d.id))||null;
@@ -29597,7 +29597,7 @@ async function docHoldNotesFor(ct){
     const by = {}; (hs||[]).forEach(r=>{ (by[r.document_id]=by[r.document_id]||[]).push(r); });
     const out = [];
     live.forEach(d=>{
-      const revs = (by[d.id]||[]).sort((x,y)=> (Number(x.rev_number)||0)-(Number(y.rev_number)||0) || String(x.changed_at||"").localeCompare(String(y.changed_at||"")) || (Number(x.id)||0)-(Number(y.id)||0));
+      const revs = (by[d.id]||[]).sort((x,y)=> docRevCmp(x,y));
       const last = revs[revs.length-1];
       if(!last || !/production\s*hold/i.test(last.status||"")) return;
       const withNote = [...revs].reverse().find(r=>r.hold_note && /production\s*hold/i.test(r.status||""));
@@ -73940,7 +73940,7 @@ async function docNonCritRelease(cn, by, dcNo){
     const initName = ourInit.find(x=>/initial/i.test(x)) || ourInit.find(x=>!/comment|code|resubmi|hold/i.test(x)) || "";
     for(const d of live){
       const revs = (hist||[]).filter(r=>String(r.document_id)===String(d.id))
-        .sort((x,y)=> (Number(x.rev_number)||0)-(Number(y.rev_number)||0) || String(x.changed_at||"").localeCompare(String(y.changed_at||"")) || (Number(x.id)||0)-(Number(y.id)||0));
+        .sort((x,y)=> docRevCmp(x,y));
       const last = revs[revs.length-1];
       if(!last || !parked.has(last.status||"")) continue;
       // a placeholder revision (never sent) is removed, so the card reads "initial submission pending";
@@ -74007,6 +74007,10 @@ const docOnBoard = (category)=> !DOC_BOARD_SKIP.test(String(category||"").trim()
 const docSkips = (row)=> !!(row && row.skip_checks);
 const docPickable = (rows)=> (rows||[]).filter(r=>!docSkips(r));
 // 175: the next revision after the latest. A loaded revision never sent (legacy_unsent) goes out at the same Rev.
+// 2026-12-15T16:00:00Z (Mokesh #43): within one revision our Out always comes before the client's In, whatever dates were typed.
+// (A Rev 2 In back-dated before its Rev 2 Out made the app think the drawing was still with the client.)
+function docRevCmp(x,y){ const dr=r=>r && r.direction==="In" ? 1 : 0;
+  return (Number(x.rev_number)||0)-(Number(y.rev_number)||0) || dr(x)-dr(y) || String(x.changed_at||"").localeCompare(String(y.changed_at||"")) || (Number(x.id)||0)-(Number(y.id)||0); }
 function docExpectedNext(revs){
   if(!revs || !revs.length) return { rev:0, direction:"Out" };
   const last = revs[revs.length-1];
@@ -81629,7 +81633,7 @@ async function docBoardLoad(){
       return !!so && !/cancel|closed|hold/i.test(String(so.status||"")); }); }
   const stBy = {}; (statuses||[]).forEach(s=>{ stBy[docStatusName(s)] = s; });
   const histBy = {}; (hist||[]).forEach(r=>{ const k=String(r.document_id); (histBy[k]=histBy[k]||[]).push(r); });
-  Object.values(histBy).forEach(a=>a.sort((x,y)=> (Number(x.rev_number)||0)-(Number(y.rev_number)||0) || String(x.changed_at||"").localeCompare(String(y.changed_at||"")) || (Number(x.id)||0)-(Number(y.id)||0)));
+  Object.values(histBy).forEach(a=>a.sort((x,y)=> docRevCmp(x,y)));
   const lettersArr = letters.error ? [] : (letters.data||[]);
   const sentFor = {}; lettersArr.filter(l=>l.status==="sent").forEach(l=>{ (l.doc_ids||[]).forEach(id=>{ const k=String(id); (sentFor[k]=sentFor[k]||[]).push(l); }); });
   const taskArr = tasks.error ? [] : (tasks.data||[]).filter(t=>t.doc_id || t.doc_request_id || t.chase_letter_id);   // only document cards, whatever the filter returned
@@ -81701,6 +81705,14 @@ async function docTasksSync(data, by){
         if(it.needsUs){
           const have = it.tasks.some(t=>t.doc_round===it.round);
           if(have) continue;
+          // 2026-12-15T16:00:00Z (#43): still our work on the same document → the open card moves to the new round and stays
+          // with whoever holds it now (its person, due date and history are kept), instead of a new card on the owner's board.
+          { const carry = it.doc && it.tasks.find(t=>t.status!=="done" && !t.chase_letter_id && String(t.doc_id||"")===String(it.doc.id) && t.doc_round && t.doc_round!=="req" && t.doc_round!==it.round);
+            if(carry){
+              const tyN = !it.revs.some(r=>r.direction==="In") ? DOC_TT_INITIAL : DOC_TT_RESUB;
+              const { error: ce } = await sb.from("task_tbl").update({ doc_round:it.round, task_type:tyN, updated_at:now }).eq("id",carry.id);
+              if(!ce){ const was = carry.doc_round; carry.doc_round = it.round; await taskLog(carry.id, "App", "Card kept: "+(it.no||it.cat)+" moved to its latest entry (Rev "+(it.last?it.last.rev_number+" "+it.last.direction+" · "+(it.last.status||""):"")+"); round "+was+" → "+it.round); }
+              continue; } }
           const tyName = it.kind==="req" || !it.revs.some(r=>r.direction==="In") ? DOC_TT_INITIAL : DOC_TT_RESUB;   // 130: resubmission only once the client has returned it
           const ty = typeOf(tyName);
           const who = it.owner || null;
@@ -84970,7 +84982,7 @@ function TaskBoardScreen({ user, onOpenQuote, onStartQuote, openTaskId, onBackTo
         const by = {}; hs.forEach(r=>{ (by[r.document_id]=by[r.document_id]||[]).push(r); });
         const m = {};
         dIds.forEach(id=>{
-          const revs = (by[id]||[]).sort((x,y)=> (Number(x.rev_number)||0)-(Number(y.rev_number)||0) || String(x.changed_at||"").localeCompare(String(y.changed_at||"")) || (Number(x.id)||0)-(Number(y.id)||0));
+          const revs = (by[id]||[]).sort((x,y)=> docRevCmp(x,y));
           const last = revs[revs.length-1];
           if(!last){ m[id] = docLabelOf("our","our_action",false); return; }
           const row = sts.find(r=>docStatusName(r)===last.status);
@@ -98488,7 +98500,7 @@ function rvwBuild(cfg, D, prev, E){
   const cns = Array.from(new Set([...D.M.reg.keys(), ...D.M.so.keys()]));
   const stBy = {}; (D.statuses||[]).forEach(s=>{ stBy[docStatusName(s)] = s; });
   const H = {}; (D.hist||[]).forEach(r=>{ (H[String(r.document_id)] = H[String(r.document_id)] || []).push(r); });
-  Object.values(H).forEach(a=>a.sort((x,y)=>(Number(x.rev_number)||0)-(Number(y.rev_number)||0) || String(x.changed_at||"").localeCompare(String(y.changed_at||"")) || (Number(x.id)||0)-(Number(y.id)||0)));
+  Object.values(H).forEach(a=>a.sort((x,y)=>docRevCmp(x,y)));
   // a history line counts as "sent to the client" when it went Out, awarded a code, or sits in a client / approved list
   const sentLine = (r)=>{ if(/^out$/i.test(String(r.direction||""))) return true; if(docCodeOf(r.status)) return true; const L = docStatusListKey(stBy[r.status], r.status); return ["client","code2","phold","info","done"].includes(L); };
   const skipLine = (r)=>{ const s = stBy[r.status]; return !!(s && s.skip_checks) || (s && docStatusListKey(s, r.status)==="confirm"); };
