@@ -77,7 +77,7 @@ td:hover > .hoverPeekPop { display:block; }
 // sessionStorage guard prevents a reload loop if version.txt is ever
 // missing, unreachable, or the network is offline.
 (function(){
-  var APP_BUILD_VERSION = "2026-12-15T18:00:00Z";
+  var APP_BUILD_VERSION = "2026-12-15T19:30:00Z";
   // Published so the app can read it — issue reports record the build they
   // were raised on, which answers a good share of them outright. ONE source:
   // declaring a second copy in the app script would drift on the first build
@@ -4479,7 +4479,7 @@ function DriveFixDialog({ d, row, entType, entityRef, user, onDone, onClose }){
     setMv(m=>({ ...m, ent, docs, docId:"" })); if(!docs.length) setMsg({ tone:"warn", text:"No documents on "+ref+". Add the document there first, then move this entry." }); };
   const opt = (k, title, help)=> h("label",{ key:k, style:{ display:"flex", gap:8, alignItems:"flex-start", padding:"7px 9px", border:"1px solid "+(act===k?"#1f5c40":colors.border), borderRadius:6, cursor:"pointer", background:act===k?"#eef7f0":"#fff", marginBottom:6 } },
     h("input",{ type:"radio", checked:act===k, onChange:()=>setAct(k) }), h("div",null, h("b",{ style:{ fontSize:13 } }, title), h("div",{ style:{ fontSize:11.5, color:colors.muted } }, help)));
-  return h("div",{ style:driveModalBg, onClick:onClose }, h("div",{ style:driveBox(620), onClick:e=>e.stopPropagation() },
+  return h("div",{ style:driveModalBg, onClick:onClose, "data-nodirty":"1" }, h("div",{ style:driveBox(620), onClick:e=>e.stopPropagation() },   // 2026-12-15T19:30:00Z: the Fix box saves itself — typing in it doesn't make the screen "unsaved"
     h("div",{ style:{ fontSize:15, fontWeight:700, marginBottom:4 } },"🛠 Fix "+d.doc_number+" · Rev "+row.rev_number+" "+(row.direction||"")),
     h("div",{ style:{ fontSize:12, color:colors.muted, marginBottom:8 } },"Saved by "+(row.changed_by||"?")+(row.changed_at?" on "+fmtDMYTime(row.changed_at):"")+" · nothing is deleted: a wrong file is renamed “…-superseded-<date>” and every fix is logged."),
     !g ? h("div",{ style:{ color:colors.muted } },"Checking who may fix this…") :
@@ -14207,6 +14207,7 @@ function DatasheetModalTemplate({ openRef, openLines, model, modelItemMap, user,
     cancelRowEdit();
   };
   const resetMocEdit = (row)=>{ setValues(vv=>{ const cur={...(vv.__mocEdits||{})}; delete cur[row.label]; return {...vv,__mocEdits:cur}; }); };
+  const dsCanMaster = ()=> user?.role==="super_admin" || (postHolders("technical_head")||[]).some(n=>sameName(n, user?.employee_name||"") || sameName(n, user?.username||""));
   const addLine = async(sectionNo)=>{
     const draft = addDraft[sectionNo]||{};
     if(!draft.label || !draft.label.trim()) return;
@@ -14220,11 +14221,10 @@ function DatasheetModalTemplate({ openRef, openLines, model, modelItemMap, user,
     });
     setAddDraft(d=>({...d,[sectionNo]:{label:"",value:""}}));
     setAddLineError(e=>({...e,[sectionNo]:null}));
-    // Also add this as a real field on the Datasheet Master for this item, so
-    // every future datasheet built from this template gets it automatically —
-    // not just this one. Silently skipped if it can't reach the master (e.g.
-    // offline); the row is still saved on this datasheet either way.
+    // 2026-12-15T19:00:00Z (Karthik #41): an extra line belongs to THIS datasheet only. It goes to the Datasheet Master only when
+    // "Also add to the master" is ticked — Technical Head post or Super Admin — and then as the label only, never this quote's value.
     try{
+      if(!draft.master || !dsCanMaster()) throw { skip:true };
       const section = template.sections.find(s=>s.no===sectionNo);
       // 2026-12-15T03:00:00Z: a field of the same name already in this section is not added again (it was: "Body" 32 times on Y strainers)
       const lk = (x)=> String(x||"").toLowerCase().replace(/&/g,"and").replace(/[^a-z0-9]/g,"");
@@ -14236,8 +14236,9 @@ function DatasheetModalTemplate({ openRef, openLines, model, modelItemMap, user,
       await sb.from("datasheet_master_fields").upsert({
         item: masterItem, section_no: sectionNo, section_title: section?section.title:("Section "+sectionNo),
         section_is_bom: section?!!section.bomSection:false, field_key: key, field_label: label,
-        field_type: "text", field_order: (section?section.fields.length:0)+1, default_value: value
+        field_type: "text", field_order: (section?section.fields.length:0)+1, default_value: ""
       },{onConflict:"item,field_key"});
+      try{ await logAudit("INSERT","datasheet_master_fields",String(masterItem),"Field \""+label+"\" added to the Datasheet Master (section "+sectionNo+") from datasheet "+(openRef&&openRef.reference_number||"")+" Sl "+(openRef&&openRef.item_sl_no||""),user?.username||"unknown",null,null); }catch(x){}
     } catch(e){ if(!(e && e.skip)) console.error("Couldn't add field to Datasheet Master",e); }
 
     // Auto-save just this new row — narrow scope by design: persists this
@@ -14566,6 +14567,9 @@ function DatasheetModalTemplate({ openRef, openLines, model, modelItemMap, user,
               h("input",{value:draft.value,placeholder:"Value",onChange:e=>setAddDraft(d=>({...d,[section.no]:{...draft,value:e.target.value}})),
                 style:{flex:1,minWidth:120,padding:"5px 8px",borderRadius:4,fontSize:12,border:"1px solid "+colors.border}}),
               h("button",{onClick:()=>addLine(section.no),disabled:!!addLineSaving[section.no],style:{...btnSecondary,fontSize:11,padding:"5px 10px",opacity:addLineSaving[section.no]?0.6:1}},addLineSaving[section.no]?"Saving…":"+ Add line"),
+              dsCanMaster() ? h("label",{title:"Adds the label (not this value) as a field on the Datasheet Master, so future datasheets of this item get it",style:{display:"flex",gap:4,alignItems:"center",fontSize:11,color:colors.muted}},
+                h("input",{type:"checkbox","data-testid":"ds-add-master",checked:!!draft.master,onChange:e=>setAddDraft(d=>({...d,[section.no]:{...draft,master:e.target.checked}}))}),"Also add to the master") : null,
+              h("div",{style:{fontSize:10.5,color:colors.mutedLight,width:"100%"}},"An added line is for this datasheet only."+(dsCanMaster()?" Tick “Also add to the master” to make it a field for every future datasheet of this item (label only).":"")),
               addLineError[section.no] && h("div",{style:{fontSize:10.5,color:colors.danger,width:"100%"}},addLineError[section.no])
             )
           );
@@ -24481,6 +24485,10 @@ function SavedEstimates({ autoFile, user, sessionCompany, openTarget, onConsumed
       const loadCachedPdf = (path,bucket)=>{ const k=bucket+"|"+path; if(!storedPdfCache.has(k)) storedPdfCache.set(k, loadStoredPdf(path,bucket)); return storedPdfCache.get(k); };
       const enclLoaded = await Promise.all(offerEnclosures.map(e=> e.filePath ? loadCachedPdf(e.filePath,"quote-documents") : Promise.resolve(null)));
       let mergeProblemsReported = false;
+      // 2026-12-15T19:00:00Z (karthik build, #59): the offer this OA comes from, with its revision and date, in the OA header
+      let oaOfferTxt = ""; if(mode==="contract"){ try{ const oq = contractInfo && contractInfo.quote_reference_number;
+        if(oq){ const { data: oqr } = await sb.from("estimates").select("quote_date").eq("reference_number",oq).not("quote_date","is",null).limit(1);
+          const od = oqr && oqr[0] && oqr[0].quote_date; oaOfferTxt = String(oq)+(od ? " dated "+fmtDMY(od) : ""); } }catch(e){} }
       let oaMsPdf = []; if(mode==="contract"){ try{ const r = await pmLoad(quoteExportRef); oaMsPdf = r.rows||[]; }catch(e){} }   // 2026-11-28T14:00:00Z: the milestone schedule on the OA
       let qpdfCt = null;   // 2026-11-03T04:00:00Z: Commercial Terms page range of the last build (for the frozen Commercial PDF)
       const buildDoc = async (overrides={})=>{
@@ -24559,12 +24567,13 @@ function SavedEstimates({ autoFile, user, sessionCompany, openTarget, onConsumed
           body: [
             [
               "Customer Name",
-              {content:String(effCustomerName)+"\n\n"+addressMultiline, rowSpan:3},
+              {content:String(effCustomerName)+"\n\n"+addressMultiline, rowSpan:oaOfferTxt?4:3},
               "OA No",
               {content:quoteExportRef, styles:{textColor:[180,60,20]}}
             ],
-            [{content:"Address", rowSpan:2}, "Date", today],
+            [{content:"Address", rowSpan:oaOfferTxt?3:2}, "Date", today],
             ["Contract for future reference", {content:quoteExportRef, styles:{textColor:[180,60,20]}}],
+            ...(oaOfferTxt ? [["Our Offer No", {content:oaOfferTxt, styles:{textColor:[180,60,20]}}]] : []),
           ]
         });
         y = doc.lastAutoTable.finalY + 10;
