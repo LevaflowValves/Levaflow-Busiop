@@ -77,7 +77,7 @@ td:hover > .hoverPeekPop { display:block; }
 // sessionStorage guard prevents a reload loop if version.txt is ever
 // missing, unreachable, or the network is offline.
 (function(){
-  var APP_BUILD_VERSION = "2026-12-15T12:00:00Z";
+  var APP_BUILD_VERSION = "2026-12-15T14:30:00Z";
   // Published so the app can read it — issue reports record the build they
   // were raised on, which answers a good share of them outright. ONE source:
   // declaring a second copy in the app script would drift on the first build
@@ -72010,6 +72010,10 @@ function GrnLenPieces({ row, setRow, tags, setTags }){
 }
 // 2026-12-07T09:00:00Z: the rolls / sheets of a GRN line in sq ft or sq m — tag, length × width (mm) of each; adds up against the line's quantity
 // 2026-12-09T09:00:00Z ISSUE #34: also plates bought in Kg (Kg = size × thickness × the grade's density); more than 2 % apart cannot be saved
+// 2026-12-15T14:00:00Z (Ravi #52, #55): a plate's real weight is off its size × thickness × density by the mill's thickness
+// tolerance — thin sheets most. Allowed difference: sq ft / sq m 2 %; Kg plates up to 3 mm thk 8 %, up to 6 mm 5 %, thicker 3 %.
+// Beyond it the line still saves with a reason, and the purchase owner is told to check the bill.
+function grnPieceTol(isKg, t){ if(!isKg) return 2; const x = Number(t)||0; return !(x>0) ? 5 : x<=3 ? 8 : x<=6 ? 5 : 3; }
 function GrnAreaPieces({ row, setRow, tags, setTags, pk }){
   const ap = Array.isArray(row.ap) ? row.ap : []; const u = row.uom || "sq ft"; const qty = Number(row.qty)||0; const isKg = grnIsKg(u);
   const noT = isKg && !(Number(pk&&pk.t)>0) && ap.some(x=>!(Number(x.t)>0)); const noD = isKg && !(Number(pk&&pk.d)>0);
@@ -72018,7 +72022,8 @@ function GrnAreaPieces({ row, setRow, tags, setTags, pk }){
   const setP = (i,k,v)=> setRow(d=>({ ...d, ap:(d.ap||[]).map((x,ix)=>ix===i ? { ...x, [k]:v } : x) }));
   const same = ()=> setRow(d=>{ const f = (d.ap||[])[0]||{}; return { ...d, ap:(d.ap||[]).map(()=>({ l:f.l||"", w:f.w||"", ...(f.t ? { t:f.t } : {}) })) }; });
   const one = (x)=> grnPieceQty(x, u, pk);
-  const tot = ap.reduce((a,x)=>a+one(x),0); const diff = qty>0 ? (tot-qty)/qty*100 : 0; const ok = tot>0 && Math.abs(diff)<=2;
+  const tol = grnPieceTol(isKg, (pk&&pk.t) || (ap[0]&&ap[0].t));
+  const tot = ap.reduce((a,x)=>a+one(x),0); const diff = qty>0 ? (tot-qty)/qty*100 : 0; const ok = tot>0 && Math.abs(diff)<=tol;
   const inp = { ...inputStyle, padding:"5px 7px", fontSize:12.5 };
   const star = h("span",{style:{color:"#dc2626"}},"*");
   return h("div",{"data-testid":"grn-area-pieces",style:{marginTop:10,border:"1px solid #cfe0f5",borderRadius:6,padding:10,background:"#f6f9fd"}},
@@ -72041,7 +72046,8 @@ function GrnAreaPieces({ row, setRow, tags, setTags, pk }){
     h("div",{"data-testid":"grn-area-sum",style:{fontSize:12,marginTop:6,color:(ok||noD)?"#0f6b4f":"#a3312a"}},
       noT ? "" : noD ? "Sizes given for "+ap.length+" piece"+(ap.length===1?"":"s")+" — weight not checked (no density)."
       : !(tot>0) ? "Give the length and width of every "+what+"."
-      : (ok ? "\u2713 " : "\u2717 ")+"The "+whats+" come to "+tot.toFixed(isKg?3:2)+" "+u+" · the line says "+qty+" "+u+(Math.abs(diff)>=0.05 ? " ("+(diff>0?"+":"")+diff.toFixed(1)+" %)" : "")+(ok ? "" : " — more than 2 % apart, so this line can't be saved. Re-measure and check the count. If the pieces are right, change the Qty above to "+tot.toFixed(isKg?3:2)+" (what actually came) and tell the purchase owner to check the bill.")));
+      : (ok ? "\u2713 " : "\u2717 ")+"The "+whats+" come to "+tot.toFixed(isKg?3:2)+" "+u+" · the line says "+qty+" "+u+(Math.abs(diff)>=0.05 ? " ("+(diff>0?"+":"")+diff.toFixed(1)+" %)" : "")+(ok ? " (within "+tol+" %)" : " — more than the "+tol+" % allowed"+(isKg ? " for this thickness" : "")+". Re-measure and check the count. If the pieces are right, say why below: the line saves and the purchase owner is told to check the bill.")),
+    (!ok && tot>0 && !noT && !noD) ? h("textarea",{"data-testid":"grn-area-why",value:row.ap_why||"",onChange:e=>{ const v = e.target.value; setRow(d=>({ ...d, ap_why:v })); },placeholder:"Why is it different? e.g. weighed on our scale 29.5 kg, sheet thicker than 2.5 mm (the purchase owner is told) *",style:{...inputStyle,width:"100%",minHeight:44,marginTop:6,fontSize:12.5,borderColor:String(row.ap_why||"").trim().length<5?"#e8a5a0":undefined}}) : null);
 }
 // the chase letter to the vendor, from an MTC awaited card (WhatsApp / email / copy; every send is logged)
 function MtcChaseBtn({ task, user }){
@@ -72207,6 +72213,12 @@ function MasterCleanupScreen({ user }){
           h("td",{style:cell},h("input",{value:d.note||"",disabled:!can,onChange:e=>setD(r,{ note:e.target.value }),style:{...inputStyle,padding:"3px 6px",fontSize:12}}))); }),
       !shown.length ? h("tr",null,h("td",{colSpan:7,style:{padding:14,color:colors.muted}},"Nothing to show.")) : null))));
 }
+// 2026-12-15T14:30:00Z (Ravi #58): the GRN's PO list — open POs, plus closed (fully received) and Draft ones that show when searched. Never Service POs.
+async function grnPoOptsLoad(){
+  try{ const rows = await fetchPaged(()=>sb.from("po_register").select("po_no,vendor_name,po_date,contract_ref,po_kind,status,stage,owner_name").order("po_no"));
+    return (rows||[]).filter(p=>p.po_kind!=="SPO" && !/cancel/i.test(p.status||"") && !/cancel/i.test(p.stage||""))
+      .map(p=>({ ...p, _draft: p.status==="Draft" || p.stage==="Draft", _closed: p.status==="Closed" || p.stage==="Received" })); }
+  catch(e){ const { data } = await sb.from("po_register").select("po_no,vendor_name,po_date,contract_ref,po_kind").eq("status","Open").order("po_no"); return (data||[]).filter(p=>p.po_kind!=="SPO"); } }
 function MaterialInwardScreen({ user, sessionCompany }){
   const [locationOptions,setLocationOptions] = useState([]);
   const [employeeOptions,setEmployeeOptions] = useState([]); // Production dept employee names
@@ -72280,7 +72292,7 @@ function MaterialInwardScreen({ user, sessionCompany }){
   useEffect(()=>{ loadGrns(); },[loadGrns]);
 
   useEffect(()=>{
-    sb.from("po_register").select("po_no,vendor_name,po_date,contract_ref,po_kind").eq("status","Open").order("po_no").then(({data})=>setPoOptions((data||[]).filter(p=>p.po_kind!=="SPO")));   // 2026-12-15T12:00:00Z: a Service PO never comes to Stores   // 2026-11-22T18:30:00Z: vendor, date, contract in the list
+    grnPoOptsLoad().then(setPoOptions);   // 2026-12-15T14:30:00Z (#58): Open POs, and Closed / Draft ones found by search   // 2026-12-15T12:00:00Z: a Service PO never comes to Stores   // 2026-11-22T18:30:00Z: vendor, date, contract in the list
     sb.from("uom_tbl").select("uom").order("uom").then(({data})=>setUomOptions((data||[]).map(r=>r.uom).filter(Boolean)));
     sb.from("materials_shape").select("shape").order("shape").then(({data})=>setShapeOptions((data||[]).map(r=>r.shape).filter(Boolean)));
     sb.from("vendor_tbl").select("vendor_name").order("vendor_name").then(({data})=>setVendorOptions((data||[]).map(r=>r.vendor_name).filter(Boolean)));
@@ -72387,6 +72399,13 @@ function MaterialInwardScreen({ user, sessionCompany }){
       return;
     }
     const match = poOptions.find(p=>p.po_no===po_no);
+    if(match && match._draft){   // 2026-12-15T14:30:00Z (#58)
+      const own = match.owner_name || (postHolders("purchase_manager")[0]||"");
+      alert(po_no+" is still a Draft in the app — it was never sent to "+(match.vendor_name||"the vendor")+", so material can't be received against it yet.\n\nThe purchase owner"+(own?" ("+own+")":"")+" must finish and send the PO first. They have been told now.");
+      try{ notifyPeople([own].filter(Boolean), "📦 Stores has material / a bill for "+po_no+" ("+(match.vendor_name||"")+") but the PO is still Draft — finish and send it so the GRN can be made.", "despatch", { kind:"open", open:{ tab:"po_register" } }); }catch(e){}
+      return; }
+    if(match && match._closed && !confirm(po_no+" is marked fully received / closed.\n\nReceive more against it? The purchase owner"+(match.owner_name?" ("+match.owner_name+")":"")+" will be told to check it.")) return;
+    if(match && match._closed){ try{ notifyPeople([match.owner_name || (postHolders("purchase_manager")[0]||"")].filter(Boolean), "📦 Stores is receiving against "+po_no+" ("+(match.vendor_name||"")+"), which was marked fully received — check the quantities and the bill.", "despatch", { kind:"open", open:{ tab:"material_inward" } }); }catch(e){} }
     setDraft(d=>({...d, po_no, vendor_name: match ? match.vendor_name : d.vendor_name}));
   };
 
@@ -72395,8 +72414,7 @@ function MaterialInwardScreen({ user, sessionCompany }){
     if(!newPoDraft.vendor_name){ alert("Vendor is required."); return; }
     const { error } = await sb.from("po_register").insert({po_no:newPoDraft.po_no.trim(), vendor_name:newPoDraft.vendor_name, po_date:newPoDraft.po_date, status:"Open", source:"Register", stage:"Sent", created_by:user?.username||"unknown"});
     if(error){ alert("Could not register PO: "+error.message); return; }
-    const { data } = await sb.from("po_register").select("po_no,vendor_name,po_date,contract_ref").eq("status","Open").order("po_no");
-    setPoOptions(data||[]);
+    setPoOptions(await grnPoOptsLoad());
     setDraft(d=>({...d, po_no:newPoDraft.po_no.trim(), vendor_name:newPoDraft.vendor_name}));
     setShowAddPo(false);
   };
@@ -72553,7 +72571,12 @@ function MaterialInwardScreen({ user, sessionCompany }){
       if(isKg && !(t>0) && ap.some(x=>!(Number(x.t)>0))){ alert("This plate line is bought in Kg, but its spec “"+(itemDraft.spec||"—")+"” has no thickness — the app can't work out the weight of the pieces.\n\nWhat to do: press “🧾 Request spec” above the Shape box and ask for the spec with its thickness (e.g. Plate-10mm). "+postPersonText("technical_head")+" adds it. Then pick it here and press Save item again."); return; }
       if(!isKg || d>0){
         const tot = ap.reduce((a,x)=>a+grnPieceQty(x,u,{ t, d }),0), q = Number(itemDraft.qty)||0; const pct = q>0 ? (tot-q)/q*100 : 0;
-        if(q>0 && Math.abs(pct)>2){ alert("This line can't be saved: the pieces come to "+tot.toFixed(isKg?3:2)+" "+u+" but the line says "+q+" "+u+" ("+(pct>0?"+":"")+pct.toFixed(1)+" %). They must agree within 2 %.\n\nWhat to do:\n1. Check the number of pieces and re-measure the sizes.\n2. If the pieces are right, change the Qty to "+tot.toFixed(isKg?3:2)+" (what actually came) and tell the purchase owner"+(grnPo.po && grnPo.po.owner_name ? " ("+grnPo.po.owner_name+")" : "")+" to check the bill with the vendor.\n\nThen press Save item again."); return; } }
+        const tol = grnPieceTol(isKg, t || (ap[0]&&ap[0].t));   // 2026-12-15T14:00:00Z
+        if(q>0 && Math.abs(pct)>tol){ const why = String(itemDraft.ap_why||"").trim();
+          if(why.length<5){ alert("The pieces come to "+tot.toFixed(isKg?3:2)+" "+u+" but the line says "+q+" "+u+" ("+(pct>0?"+":"")+pct.toFixed(1)+" %) — more than the "+tol+" % allowed"+(isKg?" for this thickness":"")+".\n\nWhat to do:\n1. Check the number of pieces and re-measure the sizes.\n2. If the pieces are right, write why in the box under the pieces (e.g. weighed on our scale, sheet thicker than the spec) and press Save item again. The line saves, and the purchase owner"+(grnPo.po && grnPo.po.owner_name ? " ("+grnPo.po.owner_name+")" : "")+" is told to check the bill with the vendor."); return; }
+          try{ const own = (grnPo.po && grnPo.po.owner_name) ? [grnPo.po.owner_name] : postHolders("purchase_manager");
+            await notifyPeople(own, "⚖ GRN "+(draft.grn_no||"")+" · "+(draft.po_no||"")+" · "+(itemDraft.description||itemDraft.spec||"")+": pieces "+tot.toFixed(isKg?3:2)+" "+u+" vs "+q+" "+u+" ("+(pct>0?"+":"")+pct.toFixed(1)+" %). Stores says: "+why+" — check the bill with the vendor.", "despatch", { kind:"open", open:{ tab:"material_inward" } });
+            await logAudit("UPDATE","grn_items",draft.grn_no||"","Piece weight/area off by "+pct.toFixed(1)+" % (allowed "+tol+" %) — saved with reason: "+why,user?.username||"",null,null); }catch(e){} } }
     }
     if(itemDraft.shape && !lenOn && tagBasis==="Per No" && !grnPiecesOf(itemDraft)){ alert("This line is bought in "+itemDraft.uom+" — tags go one per piece, not one per "+itemDraft.uom+".\n\nType the No. of pieces you received (bars / sheets / rolls) in the tag box below, then press Save item again."); return; }   // 2026-12-07T07:00:00Z
     if(itemDraft.shape && !lenOn && tagBasis==null){ alert("Still reading the shape's tagging rule — press Save item again in a moment."); return; }   // 2026-11-30T04:00:00Z
@@ -72663,10 +72686,31 @@ function MaterialInwardScreen({ user, sessionCompany }){
     await loadLineItemsFor(selected.grn_no); };
   const gFill = (!creatingNew && !isCleared && draft.po_no && (grnPo.lines||[]).length && grnFillRows("", grnPo.lines, lineItems).length) ? h("button",{"data-testid":"grn-fill-po",onClick:fillFromPo,style:{...btnSmall,marginTop:10,marginRight:8,background:"#0c447c",color:"#fff",borderColor:"#0c447c",fontWeight:600}},"⬇ Fill lines from PO "+draft.po_no) : null;
   const gCh = (grnPo.charges||[]);
-  const gFoot = (gEx && lineItems.length) ? h("tr",{key:"grnv-tot","data-testid":"grn-val-total",style:{borderTop:"2px solid "+colors.border,background:"#f7f6f1",fontWeight:700}},
-    h("td",{colSpan:8,style:{padding:"6px",fontSize:12.5,textAlign:"right"}},"Total at PO rates"+(gEx.missing?" — "+gEx.missing+" line"+(gEx.missing>1?"s":"")+" without a rate":"")),
-    h("td",{style:gR},""), h("td",{style:gR},fmt2(gEx.basic)), h("td",{style:gR},""), h("td",{style:gR},fmt2(gEx.gst)), h("td",{"data-testid":"grn-val-grand",style:gR},fmt2(gEx.total)),
-    h("td",{colSpan:4,style:{padding:"6px",fontSize:11.5,fontWeight:400,color:colors.muted}}, gCh.length ? "PO charges (whole PO, not in this total): "+gCh.map(c=>(c.description||"Charge")+" ₹ "+fmt2(Number(c.amount)||Number(c.rate)||0)).join(" · ") : "")) : null;
+  // 2026-12-15T13:00:00Z (Ravi #30/#54): the PO's charges (P&F, transport …) as their own rows, and the GRN total with charges beside the bill
+  const gLegV = grnIsLegacy(grnPo.po);
+  const gRgV = (gEx && lineItems.length && !gLegV) ? grnRange(gEx, gCh, grnPo.used) : null;
+  const gRmV = gRgV ? grnRangeMatch(gRgV, draft.bill_amount) : null;
+  const gChRows = gRgV ? [
+    ...gRgV.pct.map(c=>({ k:"p"+c.id, label:c.label+" ("+c.rate+"% of the lines)", amt:c.amt, note:"% on this GRN's value" })),
+    ...gRgV.lumps.map(c=>{ const fromBill = gRmV && gRmV.ok; const amt = fromBill ? r2(Number((gRmV.take||{})[c.id])||0) : c.left;
+      return { k:"l"+c.id, label:c.label, amt, note:(fromBill ? "from the bill amount" : "up to")+" · ₹ "+fmt2(c.left)+" of ₹ "+fmt2(c.amount)+" still left on the PO"+(c.taken>0?" (₹ "+fmt2(c.taken)+" on earlier GRNs)":"") }; }) ].filter(x=>x.amt>0 || !(gRmV && gRmV.ok)) : [];
+  const gChBasic = r2(gChRows.reduce((t,x)=>t+x.amt,0)); const gChGst = gRgV ? r2(gChBasic*gRgV.gp/100) : 0;
+  const gGrand = gEx ? r2((Number(gEx.total)||0) + gChBasic + gChGst) : 0;
+  const gBillV = draft.bill_amount==null || draft.bill_amount==="" ? null : Number(draft.bill_amount);
+  const gFoot = (gEx && lineItems.length) ? [
+    h("tr",{key:"grnv-tot","data-testid":"grn-val-total",style:{borderTop:"2px solid "+colors.border,background:"#f7f6f1",fontWeight:700}},
+      h("td",{colSpan:8,style:{padding:"6px",fontSize:12.5,textAlign:"right"}},"Lines at PO rates"+(gEx.missing?" — "+gEx.missing+" line"+(gEx.missing>1?"s":"")+" without a rate":"")),
+      h("td",{style:gR},""), h("td",{style:gR},fmt2(gEx.basic)), h("td",{style:gR},""), h("td",{style:gR},fmt2(gEx.gst)), h("td",{"data-testid":"grn-val-grand",style:gR},fmt2(gEx.total)),
+      h("td",{colSpan:4,style:{padding:"6px",fontSize:11.5,fontWeight:400,color:colors.muted}}, gLegV && gCh.length ? "Old-ERP PO: its charges are checked by Accounts by hand" : "")),
+    ...gChRows.map(c=>h("tr",{key:"grnv-ch-"+c.k,"data-testid":"grn-val-charge",style:{background:"#fbfaf4"}},
+      h("td",{colSpan:8,style:{padding:"6px",fontSize:12.5,textAlign:"right"}},"+ "+c.label+" (PO charge)"),
+      h("td",{style:gR},""), h("td",{style:gR},fmt2(c.amt)), h("td",{style:gR},gRgV.gp+" %"), h("td",{style:gR},fmt2(r2(c.amt*gRgV.gp/100))), h("td",{style:gR},fmt2(r2(c.amt*(1+gRgV.gp/100)))),
+      h("td",{colSpan:4,style:{padding:"6px",fontSize:11.5,color:colors.muted}}, c.note))),
+    gChRows.length ? h("tr",{key:"grnv-grand","data-testid":"grn-val-with-charges",style:{borderTop:"2px solid "+colors.border,background:"#eef5f1",fontWeight:700}},
+      h("td",{colSpan:8,style:{padding:"6px",fontSize:12.5,textAlign:"right"}},"GRN total (with charges)"),
+      h("td",{style:gR},""), h("td",{style:gR},fmt2(r2(gEx.basic+gChBasic))), h("td",{style:gR},""), h("td",{style:gR},fmt2(r2(gEx.gst+gChGst))), h("td",{style:gR},fmt2(gGrand)),
+      h("td",{colSpan:4,style:{padding:"6px",fontSize:12,fontWeight:700,color: gBillV==null ? colors.muted : Math.abs(gBillV-gGrand)<=1 ? "#0f6e56" : "#a3312a"}},
+        gBillV==null ? "Type the bill amount (as printed) above to compare" : Math.abs(gBillV-gGrand)<=1 ? "✓ matches the bill ₹ "+fmt2(gBillV) : "✗ bill ₹ "+fmt2(gBillV)+" — differs by ₹ "+fmt2(r2(gBillV-gGrand))+(gRmV && !gRmV.ok ? " (outside the PO range — Accounts will ask Purchase)" : ""))) : null ] : null;
   // ==== end GRN VALUES on the screen
 
   const generateGrnPdf = ()=>{
@@ -72804,9 +72848,10 @@ function MaterialInwardScreen({ user, sessionCompany }){
           ),
           h("div",null,h("div",{style:{fontSize:11.5,color:colors.muted,marginBottom:3}},"P.O. no"),
             isCleared ? null : h("input",{"data-testid":"grn-po-find",value:poQ,onChange:e=>setPoQ(e.target.value),placeholder:"Find PO — no, vendor, contract…",style:{...inputStyle,marginBottom:4,fontSize:12}}),
+            isCleared ? null : h("div",{style:{fontSize:10.5,color:colors.muted,marginBottom:3}},"The list shows open POs. Type a PO no. or vendor to find closed and Draft POs too. Not in the app at all: “+ Register a PO…” at the end."),
             h("select",{"data-testid":"grn-po-pick",value:draft.po_no,disabled:isCleared,onChange:e=>onPoChange(e.target.value),style:inputStyle},h("option",{value:""},"—"),
-              poOptions.filter(p=>p.po_no===draft.po_no || !poQ.trim() || [p.po_no,p.vendor_name,p.contract_ref,p.po_date?fmtDMY(p.po_date):""].join(" ").toLowerCase().includes(poQ.trim().toLowerCase()))
-                .map(p=>h("option",{key:p.po_no,value:p.po_no},[p.po_no,p.vendor_name,p.po_date?fmtDMY(p.po_date):"",p.contract_ref].filter(Boolean).join(" · "))),h("option",{value:"__register_new__"},"+ Register a PO…")),
+              poOptions.filter(p=>p.po_no===draft.po_no || (!poQ.trim() ? !(p._closed||p._draft) : [p.po_no,p.vendor_name,p.contract_ref,p.po_date?fmtDMY(p.po_date):""].join(" ").toLowerCase().includes(poQ.trim().toLowerCase())))
+                .map(p=>h("option",{key:p.po_no,value:p.po_no},[p.po_no,p.vendor_name,p.po_date?fmtDMY(p.po_date):"",p.contract_ref].filter(Boolean).join(" · ")+(p._draft?"  — DRAFT, not sent":p._closed?"  — closed (fully received)":""))),h("option",{value:"__register_new__"},"+ Register a PO…")),
             showAddPo ? h("div",{style:{marginTop:8,border:"1px solid "+colors.border,borderRadius:6,padding:10,background:"#faf9f4"}},
               h("div",{style:{fontSize:11,color:colors.mutedLight,marginBottom:6}},"Register a PO that already exists (created outside this app)"),
               h("input",{placeholder:"P.O. no",value:newPoDraft.po_no,onChange:e=>setNewPoDraft(d=>({...d,po_no:e.target.value})),style:{...inputStyle,marginBottom:6}}),
