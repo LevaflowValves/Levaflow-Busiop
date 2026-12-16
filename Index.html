@@ -77,7 +77,7 @@ td:hover > .hoverPeekPop { display:block; }
 // sessionStorage guard prevents a reload loop if version.txt is ever
 // missing, unreachable, or the network is offline.
 (function(){
-  var APP_BUILD_VERSION = "2026-12-16T07:00:00Z";
+  var APP_BUILD_VERSION = "2026-12-16T10:00:00Z";
   // Published so the app can read it — issue reports record the build they
   // were raised on, which answers a good share of them outright. ONE source:
   // declaring a second copy in the app script would drift on the first build
@@ -707,7 +707,10 @@ function canSeeValvePrice(user){ return !IS_LEVAFLOW_SITE || (user && (user.role
 if(APP_SETTINGS.appTitle){ try{ document.title = String(APP_SETTINGS.appTitle); }catch(e){} }
 // ===================== 2026-11-26T10:00:00Z: HEALTH WATCH — every database request is counted here (no extra requests) =====================
 // Wrapped before the Supabase client is made, so the client uses it. Only the browser's own memory is used.
-const HW = { log:[], pending:new Map(), seq:0, born:Date.now() };
+const HW = { log:[], pending:new Map(), seq:0, born:Date.now(), wakeAt:0, unloading:false, tick:Date.now() };
+try{ setInterval(()=>{ const n = Date.now(); if(n-HW.tick > 60e3) HW.wakeAt = n; HW.tick = n; }, 15e3);   // 2026-12-16T09:00:00Z: a long gap = the computer slept
+  window.addEventListener("pagehide", ()=>{ HW.unloading = true; }); window.addEventListener("beforeunload", ()=>{ HW.unloading = true; });
+  window.addEventListener("online", ()=>{ HW.wakeAt = Date.now(); }); document.addEventListener("visibilitychange", ()=>{ if(document.visibilityState==="visible") HW.wakeAt = Math.max(HW.wakeAt, Date.now()-60e3); }); }catch(e){}
 (function(){ try{ const F = window.fetch; if(!F || F.__hw) return;
   const nf = function(input, init){
     let url = ""; try{ url = String((input && input.url) || input || ""); }catch(e){}
@@ -715,8 +718,11 @@ const HW = { log:[], pending:new Map(), seq:0, born:Date.now() };
     const id = ++HW.seq, t0 = Date.now();
     const m = url.match(/\/rest\/v1\/(?:rpc\/)?([a-z0-9_]+)/) || url.match(/\/auth\/v1\/([a-z]+)/); const tbl = m ? m[1] : "?";
     HW.pending.set(id, { t0, tbl });
-    const done = (st)=>{ HW.pending.delete(id); HW.log.push({ at:Date.now(), tbl, st, ms:Date.now()-t0, q:url.replace(/^.*\/(rest|auth)\/v1\//,"").replace(/=[^&]*/g,"=").slice(0,140) }); if(HW.log.length>8000) HW.log.splice(0, 3000); };
-    return F.apply(this, arguments).then(r=>{ done(r.status); return r; }, e=>{ done(0); throw e; }); };
+    const done = (st, err)=>{ HW.pending.delete(id);
+      // 2026-12-16T09:00:00Z INCIDENTS: an unanswered request while offline, hidden, closing, just after the computer woke, or cancelled is not a database fault
+      const ign = st===0 && (navigator.onLine===false || document.visibilityState==="hidden" || HW.unloading || Date.now()-HW.wakeAt < 90e3 || t0 < HW.wakeAt || (err && err.name==="AbortError"));
+      HW.log.push({ at:Date.now(), tbl, st, ign, ms:Date.now()-t0, q:url.replace(/^.*\/(rest|auth)\/v1\//,"").replace(/=[^&]*/g,"=").slice(0,140) }); if(HW.log.length>8000) HW.log.splice(0, 3000); };
+    return F.apply(this, arguments).then(r=>{ done(r.status); return r; }, e=>{ done(0, e); throw e; }); };
   nf.__hw = true; window.fetch = nf; }catch(e){} })();
 // 2026-12-09T11:00:00Z LOAD — SHARED READS. A whole-list read (fetchPaged) is kept 90 seconds and shared by every screen in this browser;
 // two screens asking for the same list at the same moment share one read. Any save to a table in this browser drops that table's kept lists at
@@ -765,6 +771,28 @@ function rcBust(t, keepYoung){ const now = Date.now(); try{ mcClear(t, keepYoung
           return inf.then(c2=> make(c2)); } } }catch(e){}
     return F.apply(this, arguments); };
   nf.__mc = true; nf.__rc = F.__rc; nf.__hw = F.__hw; window.fetch = nf; }catch(e){} })();
+// 2026-12-16T09:00:00Z INCIDENTS — SHARED READS (burst): the very same read asked for again within 5 seconds is answered from the first one.
+// Any save in this browser to that table (or a Refresh / Reload button) ends it at once, so your own changes always show.
+const BS = new Map(), BS_INF = new Map(); const BS_TTL = 5e3; const BS_SKIP = /^(app_incident_tbl|rpc\/)/;
+(function(){ try{ const F = window.fetch; if(!F || F.__bs) return;
+  const hget = (input, init, n)=>{ try{ const h = (init && init.headers) || (input && input.headers) || {}; if(typeof h.get==="function") return h.get(n)||""; for(const k in h) if(k.toLowerCase()===n.toLowerCase()) return String(h[k]||""); }catch(e){} return ""; };
+  const nf = function(input, init){
+    try{ const url = typeof input==="string" ? input : (input && input.url) || ""; const m = String((init && init.method) || (input && input.method) || "GET").toUpperCase();
+      if(m==="GET" && /\/rest\/v1\//.test(url)){ const t = rcTbl(url);
+        if(!BS_SKIP.test(t)){
+          const key = (window.__sessUser||"")+"|"+url+"|"+hget(input,init,"Accept")+"|"+hget(input,init,"Prefer")+"|"+hget(input,init,"Range");
+          const bust = ()=> Math.max(RC_BUST.get(t)||0, RC_BUST.get("*")||0);
+          const make = (c)=> new Response([101,204,205,304].includes(c.status) ? null : c.body, { status:c.status, statusText:c.statusText, headers:c.headers });
+          const c = BS.get(key); if(c && Date.now()-c.at < BS_TTL && bust() < c.started) return Promise.resolve(make(c));
+          let inf = BS_INF.get(key);
+          if(!inf || bust() >= inf.started){ const started = Date.now();
+            inf = F.apply(this, arguments).then(async r=>{ const body = await r.text(); const c2 = { at:Date.now(), started, status:r.status, statusText:r.statusText, headers:Array.from(r.headers.entries()), body };
+                if((r.status===200 || r.status===206) && body.length < 3e6){ BS.set(key, c2); if(BS.size > 400){ const now = Date.now(); for(const [k,v] of Array.from(BS.entries())) if(now-v.at > BS_TTL) BS.delete(k); if(BS.size > 400) Array.from(BS.keys()).slice(0,150).forEach(k=>BS.delete(k)); } }
+                return c2; }).finally(()=>{ if(BS_INF.get(key)===inf) BS_INF.delete(key); });
+            inf.started = started; BS_INF.set(key, inf); }
+          return inf.then(c2=>make(c2)); } } }catch(e){}
+    return F.apply(this, arguments); };
+  nf.__bs = true; nf.__mc = F.__mc; nf.__rc = F.__rc; nf.__hw = F.__hw; window.fetch = nf; }catch(e){} })();
 try{ document.addEventListener("click", (e)=>{ try{ const b = e.target && e.target.closest && e.target.closest("button"); if(b && /\b(refresh|reload)\b/i.test(b.textContent||"")) rcBust("*", true); }catch(x){} }, true); }catch(e){}   // 2026-12-15T01:00:00Z LOAD2: masters read in the last 10 min stay
 const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
 // ===================================================================================================================
@@ -2015,6 +2043,23 @@ function slNoBaseSalesDisplay(est, allLines, currency, fx){
   const inr = slNoBaseSalesInr(est, allLines);
   return String(currency||"INR").toUpperCase()==="INR" ? inr : (fx>0 ? inr/fx : 0);
 }
+const SLP_CACHE = new Map(); const SLP_TABLES = ["quote_testing_mode_tbl","quote_sl_extra_price_tbl","quote_sl_testing_tbl","estimates","estimate_lines","quote_global_testing_tbl"];
+async function slPriceData(ref){   // kept 20 s; a save in this browser to any of these tables (or Refresh / Reload) reads again
+  const bust = ()=> Math.max(RC_BUST.get("*")||0, ...SLP_TABLES.map(t=>RC_BUST.get(t)||0));
+  const c = SLP_CACHE.get(ref); if(c && Date.now()-c.at < 20e3 && bust() < c.at) return c.p;
+  const at = Date.now();
+  const p = Promise.all([
+    sb.from("quote_testing_mode_tbl").select("mode").eq("reference_number",ref).maybeSingle(),
+    sb.from("quote_sl_extra_price_tbl").select("item_sl_no,price").eq("reference_number",ref),
+    sb.from("quote_sl_testing_tbl").select("item_sl_no,price").eq("reference_number",ref),
+    sb.from("estimates").select("item_sl_no,order_qty,po_sales_price,po_price_value,po_price_currency,po_price_fx").eq("reference_number",ref),
+    sb.from("estimate_lines").select("item_sl_no,qty_required,rate,sf,is_direct_price,sales_price").eq("reference_number",ref),
+    sb.from("quote_global_testing_tbl").select("test_name,rate").eq("reference_number",ref)
+  ]).then(([a,b,c2,d,e,f])=>({ modeRow:a.data||null, slExtra:b.data||[], slTesting:c2.data||[], allEstimates:d.data||[], allLines:e.data||[], globalTestingRows:f.data||[] }));
+  p.catch(()=>SLP_CACHE.delete(ref));
+  SLP_CACHE.set(ref, { at, p }); if(SLP_CACHE.size > 60) SLP_CACHE.delete(SLP_CACHE.keys().next().value);
+  return p;
+}
 async function computeSlNoFoldedSalesTotal(referenceNumber, itemSlNo, orderQty){
   return (await computeSlNoPricing(referenceNumber, itemSlNo, orderQty)).total;
 }
@@ -2023,14 +2068,10 @@ async function computeSlNoFoldedSalesTotal(referenceNumber, itemSlNo, orderQty){
 async function computeSlNoPricing(referenceNumber, itemSlNo, orderQty){
   const qty = orderQty||1;
   if(!referenceNumber || !itemSlNo) return { total:0, exact:false };
-  const [{data:modeRow},{data:slExtraRows},{data:slTestingRows},{data:allEstimates},{data:allLines},{data:globalTestingRows}] = await Promise.all([
-    sb.from("quote_testing_mode_tbl").select("mode").eq("reference_number",referenceNumber).maybeSingle(),
-    sb.from("quote_sl_extra_price_tbl").select("price").eq("reference_number",referenceNumber).eq("item_sl_no",itemSlNo),
-    sb.from("quote_sl_testing_tbl").select("price").eq("reference_number",referenceNumber).eq("item_sl_no",itemSlNo),
-    sb.from("estimates").select("item_sl_no,order_qty,po_sales_price,po_price_value,po_price_currency,po_price_fx").eq("reference_number",referenceNumber),
-    sb.from("estimate_lines").select("item_sl_no,qty_required,rate,sf,is_direct_price,sales_price").eq("reference_number",referenceNumber),
-    sb.from("quote_global_testing_tbl").select("test_name,rate").eq("reference_number",referenceNumber)
-  ]);
+  // 2026-12-16T09:00:00Z INCIDENTS: the quote is read once (6 reads) and every Sl No is worked out from it — was 6 reads per Sl No
+  const P = await slPriceData(referenceNumber);
+  const modeRow = P.modeRow, allEstimates = P.allEstimates, allLines = P.allLines, globalTestingRows = P.globalTestingRows;
+  const slExtraRows = P.slExtra.filter(r=>String(r.item_sl_no)===String(itemSlNo)), slTestingRows = P.slTesting.filter(r=>String(r.item_sl_no)===String(itemSlNo));
   // Same formula the BOM footer itself uses — live, never stale. A Direct
   // Price line has no rate/sf (it's hand-priced, not BOM-costed) — its real
   // contribution is qty_required × orderQty × its own sales_price instead.
@@ -5269,7 +5310,19 @@ function MenuTabs({ user, active, onChange, onRefresh, compact }) {
   if(woCanSee(user) && !visibleGroups.some(g=>(g.tabs||[]).some(t=>t.key==="work_orders"))){   // 2026-12-02T11:00:00Z: 🛠 Work Orders — its own tab, after Order Status
     const oi = visibleGroups.findIndex(g=>g.label==="Order Status"); const wg = { label:"Work Orders", tabs:[{ key:"work_orders", label:"🛠 Work Orders" }] };
     if(oi>=0) visibleGroups.splice(oi+1, 0, wg); else visibleGroups.push(wg); }
-  { const tm = {}; visibleGroups1.forEach(g=>allTabsOf(g).forEach(t=>{ if(!tm[t.key]) tm[t.key] = g.label; })); [...groups].forEach(g=>allTabsOf(g).forEach(t=>{ if(!tm[t.key]) tm[t.key] = g.label; })); OM_KEYS.forEach(k=>{ if(!tm[k]) tm[k] = "Reports"; }); MFG_KEYS.forEach(k=>{ tm[k] = "Production"; }); if(!tm.orders_money) tm.orders_money = "Reports"; if(!tm.chase_ship) tm.chase_ship = "Order Status"; if(!tm.chase_all) tm.chase_all = "Order Status"; if(!tm.chase_pay) tm.chase_pay = "Accounts"; if(!tm.chase_qc) tm.chase_qc = "QC"; tm.work_orders = "Work Orders"; window.__tabMenu = tm; const tl = { home:"Home", authorization_codes:"Authorization Codes", deletion_codes:"Deletion Codes", rights_grid:"Rights Grid", despatch_dc:"Delivery Challans (DC)", despatch_opt1:"DC › Option 1 — DC → QC → bill", despatch_bill_first:"DC › Option 2 — bill first, QC later", orders_money:"Pending Orders – By value", chase_ship:"📨 Chase letters — ship-to", chase_pay:"📨 Chase letters — payment", chase_qc:"📨 RFI reminders", chase_all:"📨 Chase letters pending — all", om_pend:"Pending orders (by stage)", om_desp:"Despatches", om_coll:"Collections", om_ahead:"Look ahead", om_dash:"Dashboard – orders & money", qt_pf_check:"P&F text check", qt_pf_check_c:"P&F text check" }; [...visibleGroups1, ...groups].forEach(g=>allTabsOf(g).forEach(t=>{ if(!tl[t.key]) tl[t.key] = t.label; })); window.__tabLabel = tl; }
+  { // 2026-12-16T10:00:00Z 📊 DASHBOARDS — every dashboard in one menu (moved here from their old places); new ones for Super Admins and heads of department
+    const DASH_SUBS = [["Sales",["dashboards","crm_dashboards","customer_insights"]],["Orders & money",["om_pend","om_desp","om_coll","om_ahead","om_dash","orders_money","os_insights"]],["Production",["mfg_dash"]],["Purchase",["pur_insights"]],["Accounts",["acc_dash"]],["Attendance",["att_insights"]],["Activity",["activity_today","activity_report","reports_activity"]]];
+    const want = new Set(DASH_SUBS.flatMap(d=>d[1])); const found = new Map();
+    const take = (tabs)=> (tabs||[]).filter(t=>{ if(want.has(t.key)){ if(!found.has(t.key)) found.set(t.key, t); return false; } return true; });
+    for(let i=visibleGroups.length-1;i>=0;i--){ const g = visibleGroups[i];
+      if(g.tabs){ const nt = take(g.tabs); if(!nt.length) visibleGroups.splice(i,1); else visibleGroups[i] = { ...g, tabs:nt }; }
+      else if(g.subgroups){ const sgs = g.subgroups.map(sg=>({ ...sg, tabs:take(sg.tabs) })).filter(sg=>sg.tabs.length); if(!sgs.length) visibleGroups.splice(i,1); else visibleGroups[i] = { ...g, subgroups:sgs }; } }
+    let isHodPost = false; try{ const nm = user.employee_name || user.username || ""; const hp = (k)=> (postHolders(k)||[]).some(n=>sameName(n, nm)); isHodPost = DEPT_HEAD_POST.some(([,k])=>hp(k)) || hp("finance_director") || hp("md") || hp("hr_admin"); }catch(e){}
+    if(user.role==="super_admin" || isHodPost){ found.set("dash_overview",{ key:"dash_overview", label:"Overview" }); found.set("att_insights",{ key:"att_insights", label:"📈 Attendance insights" }); found.set("activity_today",{ key:"activity_today", label:"Today — what happened" }); }
+    if(found.has("om_pend")) found.delete("orders_money");
+    const subs = [["Overview",["dash_overview"]], ...DASH_SUBS].map(([l,ks])=>({ label:l, tabs:ks.filter(k=>found.has(k)).map(k=>found.get(k)) })).filter(x=>x.tabs.length);
+    if(subs.length) visibleGroups.splice(Math.min(1, visibleGroups.length), 0, { label:"📊 Dashboards", subgroups:subs }); }
+  { const tm = {}; visibleGroups1.forEach(g=>allTabsOf(g).forEach(t=>{ if(!tm[t.key]) tm[t.key] = g.label; })); [...groups].forEach(g=>allTabsOf(g).forEach(t=>{ if(!tm[t.key]) tm[t.key] = g.label; })); OM_KEYS.forEach(k=>{ if(!tm[k]) tm[k] = "Reports"; }); MFG_KEYS.forEach(k=>{ tm[k] = "Production"; }); if(!tm.orders_money) tm.orders_money = "Reports"; if(!tm.chase_ship) tm.chase_ship = "Order Status"; if(!tm.chase_all) tm.chase_all = "Order Status"; if(!tm.chase_pay) tm.chase_pay = "Accounts"; if(!tm.chase_qc) tm.chase_qc = "QC"; tm.work_orders = "Work Orders"; ["dash_overview","att_insights","activity_today","dashboards","crm_dashboards","customer_insights","om_pend","om_desp","om_coll","om_ahead","om_dash","orders_money","os_insights","mfg_dash","pur_insights","acc_dash","activity_report","reports_activity"].forEach(k=>{ tm[k] = "📊 Dashboards"; }); window.__tabMenu = tm; const tl = { home:"Home", dash_overview:"Dashboards › Overview", att_insights:"📈 Attendance insights", activity_today:"Today — what happened", authorization_codes:"Authorization Codes", deletion_codes:"Deletion Codes", rights_grid:"Rights Grid", despatch_dc:"Delivery Challans (DC)", despatch_opt1:"DC › Option 1 — DC → QC → bill", despatch_bill_first:"DC › Option 2 — bill first, QC later", orders_money:"Pending Orders – By value", chase_ship:"📨 Chase letters — ship-to", chase_pay:"📨 Chase letters — payment", chase_qc:"📨 RFI reminders", chase_all:"📨 Chase letters pending — all", om_pend:"Pending orders (by stage)", om_desp:"Despatches", om_coll:"Collections", om_ahead:"Look ahead", om_dash:"Dashboard – orders & money", qt_pf_check:"P&F text check", qt_pf_check_c:"P&F text check" }; [...visibleGroups1, ...groups].forEach(g=>allTabsOf(g).forEach(t=>{ if(!tl[t.key]) tl[t.key] = t.label; })); window.__tabLabel = tl; }
 
   // 2026-12-16T07:00:00Z: slim menu — one row. Groups with several direct links drop down; single links other than
   // Work Orders / Planning / Attendance go under one "Tools ▾"; long labels keep only their first part.
@@ -19065,7 +19118,7 @@ const QT_TABS = [["header","Quote header"],["bom","BOM"],["ds","Datasheets"],["c
     ".qt-st{border:2px solid #1c8c56;color:#0f6e3f;font-weight:700}.qt-rb{display:inline-block;width:70px}" +
     ".qt-slim{display:flex;align-items:center;gap:6px;font-size:12.5px;white-space:nowrap;padding:2px 4px}" +
     ".qt-tb{border:1px solid #ddd9cc;background:#fff;border-radius:6px;padding:3px 9px;font:inherit;font-size:12.5px;font-weight:600;cursor:pointer;white-space:nowrap;margin:0 0 3px 6px}.qt-tb.on{background:#1f2320;color:#fff;border-color:#1f2320}" +
-    ".qt-hc [data-testid=rb-find]{flex-wrap:nowrap!important}.qt-hc-ver{font-size:10.5px;white-space:nowrap}" +
+    "@media (max-width:1100px){.dash-ov{grid-template-columns:1fr!important}}" + ".qt-hc [data-testid=rb-find]{flex-wrap:nowrap!important}.qt-hc-ver{font-size:10.5px;white-space:nowrap}" +
     ".qt-hc{flex-wrap:nowrap!important;overflow:visible}.qt-hc>*{flex-shrink:0}.qt-hc [data-testid=rb-find] input{width:150px!important}.qt-hc>.qt-hc-ver{display:none!important}.qt-hc button{white-space:nowrap!important;flex-direction:row!important;align-items:center!important;gap:4px!important;min-height:0!important;padding-top:3px!important;padding-bottom:3px!important;line-height:1.2!important}" +
     ".qt-hc button>*{display:inline!important;margin:0!important}.qt-hc>div:has(>[data-testid]){display:flex!important;flex-wrap:nowrap!important;gap:6px!important;align-items:center}" +
     ".qt-mc>div:first-child{flex-wrap:wrap!important;row-gap:0!important}.qt-mc button{white-space:nowrap!important}" +
@@ -65450,7 +65503,8 @@ function CalcWorkbench({ user, start }){
   const [dlg,setDlg] = useState(null);
   const [move,setMove] = useState(null);
   const [newDlg,setNewDlg] = useState(false);
-  const [showList,setShowList] = useState(false);   // 2026-12-16T07:00:00Z: 🔍 Find another
+  const [showList,setShowList] = useState(false);
+  const [srcOpen,setSrcOpen] = useState(null); const [itemMore,setItemMore] = useState(false);   // 2026-12-16T08:00:00Z   // 2026-12-16T07:00:00Z: 🔍 Find another
   const lastKey = "cw-last:"+((user && user.username)||"");
   const [letter,setLetter] = useState(null);       // { html, groups, docNo, saved }
   const [sent,setSent] = useState(null);
@@ -65857,7 +65911,7 @@ function CalcWorkbench({ user, start }){
       const g = unsaved ? pageGaps(cur, it.sl) : null; const st = g ? cwGapState(g) : cwRecState(recOf(cur==="pack"?CW_PACK_CALCS[0]:cur, it.sl));
       return h("div",{key:cwSlKey(it.sl),"data-cwsl":cwSlKey(it.sl),onClick:()=>goSl(it.sl),style:{padding:"8px 10px",borderBottom:"1px solid #ecebe4",cursor:"pointer",background:on?"#fff":"transparent",boxShadow:on?"inset 3px 0 0 #1a56c9":"none"}},
         h("div",null, h("b",null,"Sl "+(cwSlKey(it.sl)||"—")), unsaved ? h("span",{style:{marginLeft:6}},cwChip2("dirty","unsaved")) : null),
-        h("div",{style:{fontSize:12}}, it.desc || (R.type==="internal" ? h("i",{style:{color:colors.muted}},"describe the item") : "—")),
+        h("div",{title:it.desc||"",style:{fontSize:12,overflowWrap:"anywhere",display:"-webkit-box",WebkitLineClamp:2,WebkitBoxOrient:"vertical",overflow:"hidden"}}, it.desc || (R.type==="internal" ? h("i",{style:{color:colors.muted}},"describe the item") : "—")),
         it.model ? h("div",{style:{fontSize:11.5,color:colors.muted}},it.model+(it.qty!=null&&it.qty!==""?" · Qty "+it.qty:"")) : null,
         h("div",{style:{marginTop:4}}, cwChip2(st[0], st[1]))); })
       : h("div",{style:{padding:10,fontSize:12,color:colors.muted}},"This reference has no Sl Nos in the app."),
@@ -65880,7 +65934,10 @@ function CalcWorkbench({ user, start }){
   const itemLine = R.type==="internal" ? h("div",{style:{display:"flex",gap:8,alignItems:"center",padding:"8px 12px",borderBottom:"1px solid #ecebe4"}},
       h("span",{style:{fontSize:12,color:colors.muted}},"Item (Sl "+(cwSlKey(sl)||"—")+")"),
       h("input",{"data-cwdesc":"1",value:(it&&it.desc)||"",disabled:!editing||cwSlKey(sl)==="",onChange:e=>setItemDesc(sl, e.target.value),placeholder:"e.g. Basket strainer 150NB, 150#",style:{...inputStyle,padding:"5px 8px",fontSize:12.5,maxWidth:420}}))
-    : h("div",{style:{padding:"7px 12px",fontSize:12.5,borderBottom:"1px solid #ecebe4",background:"#eef3fd"}}, it ? h("b",null,cwItemText(it)) : h("span",{style:{color:colors.danger}},"Sl No not on the "+cwRefWord(R.type).toLowerCase()));
+    : h("div",{"data-cwitem":"1",style:{padding:"6px 12px",fontSize:12.5,borderBottom:"1px solid #c9d6ea",background:"#e7effb",minWidth:0}},   // 2026-12-16T08:00:00Z: wraps (was one line that widened the page)
+        it ? h(React.Fragment,null, h("div",{style:{overflowWrap:"anywhere",...(itemMore?{}:{display:"-webkit-box",WebkitLineClamp:2,WebkitBoxOrient:"vertical",overflow:"hidden"})}}, h("b",null,"Sl "+it.sl+(it.model?" · "+it.model:"")+(it.qty!=null&&it.qty!==""?" · Qty "+it.qty:"")), " — ", it.desc||"—"),
+            String(it.desc||"").length>140 ? h("span",{onClick:()=>setItemMore(m=>!m),style:{color:"#1f5fbf",cursor:"pointer",fontSize:11.5}}, itemMore?"▴ less":"▸ more") : null)
+          : h("span",{style:{color:colors.danger}},"Sl No not on the "+cwRefWord(R.type).toLowerCase()));
   let body = null;
   const lockWrap = (node)=> editing ? node : h("div",{style:{position:"relative"}}, h("div",{style:{pointerEvents:"none",opacity:.92}}, node), h("div",{onClick:()=>setMsg({ k:"warn", t:"Read-only — press ✎ Edit to change." }),style:{position:"absolute",inset:0,cursor:"not-allowed"}}));
   if(isPack){
@@ -65902,32 +65959,42 @@ function CalcWorkbench({ user, start }){
   } else {
     const ev = cwEval(def, vals, true); const G = cwGaps(def, vals, src); const nGap = cwGapN(G.gaps); const dcl = nGap ? [] : cwDeclares(def, ev, units);
     const gapOf = {}; G.gaps.client.forEach(g=>gapOf[g.k]="client"); G.gaps.our.forEach(g=>gapOf[g.k]="our");
-    const inRows = ev.list.map(x=>{ const v = ev.I[x.k]; const isSel = x.dim==="text"; const er = bad[x.k]; const gp = gapOf[x.k];
-      const req = x.must || (x.dim!=="text" && !x.keep);
-      const control = isSel ? h("select",{"data-cwin":x.k,value:v,disabled:!editing,onChange:e=>setVal(x,e.target.value),style:{background:gp?"#fff1cc":"#fff6d6",color:"#1d3fb8",fontWeight:600,border:"1px solid "+(gp?"#e0a100":colors.border),borderRadius:4,padding:"3px 4px",fontSize:12.5,maxWidth:260,fontFamily:"inherit"}}, x.opts.map(o=>h("option",{key:o,value:o},o)))
+    // 2026-12-16T08:00:00Z: two-column form in groups (blue), steps folded under the result
+    const BL = { dk:"#123a73", md:"#1f5fbf", bg:"#f2f7ff", bd:"#b8cbe6", ln:"#eef2f8", hd:"#e7effb" };
+    const field = (x)=>{ const v = ev.I[x.k]; const isSel = x.dim==="text"; const er = bad[x.k]; const gp = gapOf[x.k];
+      const req = x.must || (x.dim!=="text" && !x.keep); const wide = x.dim==="free" || /^pd_l\d/.test(x.k);
+      const control = isSel ? h("select",{"data-cwin":x.k,value:v,disabled:!editing,onChange:e=>setVal(x,e.target.value),style:{width:"100%",background:gp?"#fff1cc":BL.bg,color:BL.dk,fontWeight:600,border:"1px solid "+(gp?"#e0a100":BL.bd),borderRadius:4,padding:"3px 4px",fontSize:12.5,fontFamily:"inherit"}}, x.opts.map(o=>h("option",{key:o,value:o},o)))
         : h("input",{"data-cwin":x.k,value:shownVal(x,v),readOnly:!editing,placeholder:gp?"missing":"",onChange:e=>setVal(x,e.target.value),onBlur:()=>setRaw(r=>{ const c = { ...r }; if(isFinite(vals[x.k])) delete c[x.k]; return c; }),inputMode:x.dim==="free"?"text":"decimal",title:er||"",
-            style:{width:x.dim==="free"?220:96,textAlign:x.dim==="free"?"left":"right",background:er?"#fdecea":gp?"#fff1cc":editing?"#fff6d6":"#f6f5ef",color:"#1d3fb8",fontWeight:600,border:"1px solid "+(er?colors.danger:gp?"#e0a100":colors.border),borderRadius:4,padding:"3px 6px",fontSize:12.5,fontFamily:"inherit"}});
-      const unitCell = cwHasU(x.dim) ? h("select",{"data-cwunit":x.k,value:unitOf(x),disabled:!editing,onChange:e=>setUnit(x,e.target.value),style:{border:"1px solid "+colors.border,borderRadius:4,padding:"2px 3px",fontSize:12,background:"#fff",fontFamily:"inherit"}}, Object.keys(CW_UNITS[x.dim]).map(u=>h("option",{key:u,value:u},u))) : h("span",{style:{fontSize:12,color:colors.muted}}, x.dim==="pct"?"%":"");
-      const s = src[x.k] || x.src || "Given";
-      return h("tr",{key:x.k,style:x.layer&&x.layer%2===0?{background:"#faf9f5"}:null},
-        td(h("span",{style:{display:"inline-block",minWidth:170}},x.label, req?h("span",{style:{color:colors.danger}}," *"):null, er?h("div",{style:{color:colors.danger,fontSize:11}},er):null,
-          gp?h("div",{"data-cwgap":gp,style:{color:gp==="client"?"#8a5a00":"#5e35b1",fontSize:11}}, gp==="client" ? "missing · from the client (goes in the data-required letter)" : "missing · our data (a card goes to you, your HOD gets an info line)"):null)),
-        td(control,{textAlign:"right"}), td(unitCell),
-        td(h("select",{value:s,disabled:!editing,onChange:e=>{ setSrc(m=>({ ...m, [x.k]:e.target.value })); touch(); },style:{border:0,background:"transparent",fontSize:11.5,color:s==="Assumed"?"#8a5a00":colors.muted,fontFamily:"inherit"}}, ["Given","Assumed","Client"].map(o=>h("option",{key:o,value:o},o))))); });
+            style:{width:"100%",textAlign:x.dim==="free"?"left":"right",background:er?"#fdecea":gp?"#fff1cc":editing?BL.bg:"#f4f6f9",color:BL.dk,fontWeight:600,border:"1px solid "+(er?colors.danger:gp?"#e0a100":BL.bd),borderRadius:4,padding:"3px 6px",fontSize:12.5,fontFamily:"inherit"}});
+      const unitCell = cwHasU(x.dim) ? h("select",{"data-cwunit":x.k,value:unitOf(x),disabled:!editing,onChange:e=>setUnit(x,e.target.value),style:{width:"100%",border:"1px solid "+BL.bd,borderRadius:4,padding:"2px 3px",fontSize:12,background:"#fff",fontFamily:"inherit"}}, Object.keys(CW_UNITS[x.dim]).map(u=>h("option",{key:u,value:u},u))) : h("span",{style:{fontSize:12,color:colors.muted}}, x.dim==="pct"?"%":"");
+      const s = src[x.k] || x.src || "Given"; const so = srcOpen===x.k;
+      const srcCtl = so ? h("select",{value:s,autoFocus:true,disabled:!editing,onBlur:()=>setSrcOpen(null),onChange:e=>{ setSrc(m=>({ ...m, [x.k]:e.target.value })); touch(); setSrcOpen(null); },style:{fontSize:11.5,border:"1px solid "+BL.bd,borderRadius:4,fontFamily:"inherit"}}, ["Given","Assumed","Client"].map(o=>h("option",{key:o,value:o},o)))
+        : h("button",{type:"button",title:"Source: "+s+(editing?" — click to change":""),onClick:()=>setSrcOpen(x.k),style:{border:0,background:"none",cursor:"pointer",fontSize:11,color:s==="Assumed"?"#8a5a00":s==="Client"?BL.md:colors.muted,padding:"0 2px",fontFamily:"inherit"}}, s==="Given"?"⋯":s);
+      return h("div",{key:x.k,"data-cwfield":x.k,style:{gridColumn:wide?"1 / -1":"auto",display:"grid",gridTemplateColumns:wide?"minmax(150px,240px) 1fr auto":"minmax(140px,1fr) 150px 92px auto",gap:6,alignItems:"center",padding:"5px 10px",borderBottom:"1px solid "+BL.ln,background:x.layer&&x.layer%2===0?"#f8fafd":"#fff"}},
+        h("label",{style:{fontSize:12.5}}, x.label, req?h("span",{style:{color:colors.danger}}," *"):null,
+          gp ? h("span",{"data-cwgap":gp,title:gp==="client"?"Missing — from the client: goes in the data-required letter":"Missing — our data: a card goes to you, your HOD gets an info line",style:{fontSize:10.5,fontWeight:700,borderRadius:3,padding:"0 5px",marginLeft:5,background:gp==="client"?"#fff1cc":"#efe8fb",color:gp==="client"?"#8a5a00":"#5e35b1"}}, gp==="client"?"client":"our") : null,
+          er ? h("div",{style:{color:colors.danger,fontSize:11}},er) : null),
+        control, wide ? null : unitCell, srcCtl); };
+    const secOf = (x)=>{ if(def.id==="pd"){ if(/^pd_(item|series|size|cvfrom|cv|cvu|cvbasis)$/.test(x.k)) return "Model"; if(/^pd_(sch|bore|l\d|o\d|meth|gross)$/.test(x.k)) return "Screen & bore"; if(/^pd_(clog|alw|vl)$/.test(x.k)) return "Limits"; return "Process data"; }
+      return cwWho(def, x, src)==="client" ? "Client data" : "Our design data"; };
+    const SEC_SUB = { "Model":"our data — from the Cv table", "Process data":"from the client's datasheet", "Screen & bore":"our data", "Limits":"company standard", "Client data":"from the client's datasheet", "Our design data":"our data" };
+    const secs = []; ev.list.forEach(x=>{ const n = secOf(x); let g = secs.find(y=>y.n===n); if(!g){ g = { n, xs:[] }; secs.push(g); } g.xs.push(x); });
+    const order = ["Model","Process data","Client data","Screen & bore","Our design data","Limits"]; secs.sort((a,b)=>order.indexOf(a.n)-order.indexOf(b.n));
     const stRows = ev.steps.map(s=>{ const flg = ev.flags[s.k]; const bg = flg ? "#fde8e8" : s.key ? "#e4f2e6" : null;
       return h("tr",{key:s.k,"data-cwstep":s.k}, td(s.label,{background:bg}), td(s.fx,{background:bg,fontFamily:"ui-monospace,Consolas,monospace",fontSize:11.5,color:colors.muted}),
         td(nGap ? "—" : cwShow(ev.R[s.k], s.dim, cwUnitFor(ev.list, units, s.dim)),{background:bg,textAlign:"right",fontWeight:700,whiteSpace:"nowrap",color:flg?colors.danger:s.key?"#1d6b34":colors.text})); });
-    body = h("div",null,
-      h("div",{style:{display:"flex",flexWrap:"wrap",alignItems:"flex-start"}},
-        h("div",{style:{padding:"10px 12px",minWidth:0,overflowX:"auto",flex:"1 1 520px"}}, h("div",{style:{...cwStyles.lab,fontWeight:700}},"Inputs — any unit, per row"),
-          h("table",{style:{borderCollapse:"collapse",width:"100%"}}, h("thead",null,h("tr",null,th("Input"),th("Value","right"),th("Unit"),th("Source"))), h("tbody",null,inRows))),
-        h("div",{style:{padding:"10px 12px",minWidth:0,overflowX:"auto",flex:"1 1 420px",borderLeft:"1px solid "+colors.border}}, h("div",{style:{...cwStyles.lab,fontWeight:700}},"Calculation — results in the units entered"),
-          nGap ? h("div",{"data-cwwait":"1",style:{fontSize:12.5,color:colors.muted,margin:"6px 0"}},"Can't calculate yet — missing: "+[...G.gaps.client, ...G.gaps.our].map(g=>g.label).join(", ")+". You can still Save: the page is kept with its gaps, and you come back when the data arrives.") : null,
-          h("table",{style:{borderCollapse:"collapse",width:"100%"}}, h("thead",null,h("tr",null,th("Step"),th("Formula / clause"),th("Result","right"))), h("tbody",null,stRows)))),
-      h("div",{"data-cwdeclare":"1",style:{display:"flex",flexWrap:"wrap",gap:8,padding:"10px 12px",borderTop:"1px solid "+colors.border,background:"#f1f8f2"}},
-        dcl.length ? dcl.map((d,i)=>h("span",{key:i,style:{border:"1px solid "+(d.bad?colors.danger:"#1d6b34"),color:d.bad?colors.danger:"#1d6b34",borderRadius:6,padding:"5px 10px",fontWeight:700,fontSize:12.5,background:"#fff"}}, h("span",{style:{fontWeight:400,color:colors.muted,marginRight:6}},d.label), d.value))
-          : h("span",{style:{fontSize:12.5,color:colors.muted}},"Result after the missing data is in.")),
+    body = h("div",{"data-cwform":"1"},
+      secs.map(g=>h("div",{key:g.n,"data-cwsec":g.n,style:{margin:"10px 12px 0",border:"1px solid #c9d6ea",borderRadius:8,overflow:"hidden"}},
+        h("div",{style:{display:"flex",justifyContent:"space-between",padding:"5px 10px",fontSize:11.5,letterSpacing:".05em",textTransform:"uppercase",fontWeight:700,background:BL.md,color:"#fff"}}, g.n, h("span",{style:{fontWeight:400,textTransform:"none",letterSpacing:0,opacity:.85}}, SEC_SUB[g.n]||"")),
+        h("div",{style:{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(420px,1fr))"}}, g.xs.map(field)))),
+      h("div",{"data-cwdeclare":"1",style:{display:"flex",flexWrap:"wrap",gap:8,alignItems:"center",margin:"10px 12px",padding:"8px 10px",background:BL.hd,border:"1px solid "+BL.bd,borderRadius:8}},
+        h("b",{style:{color:BL.dk,fontSize:13}},"Result"),
+        dcl.length ? dcl.map((d,i)=>h("span",{key:i,style:{border:"1px solid "+(d.bad?colors.danger:BL.md),color:d.bad?colors.danger:BL.dk,borderRadius:6,padding:"4px 10px",fontWeight:700,fontSize:12.5,background:"#fff"}}, h("span",{style:{fontWeight:400,color:colors.muted,marginRight:6}},d.label), d.value))
+          : h("span",{"data-cwwait":"1",style:{fontSize:12.5,color:"#8a5a00"}},"Can't calculate yet — missing: "+[...G.gaps.client, ...G.gaps.our].map(g=>g.label).join(", ")+". Save keeps the page with its gaps.")),
       def.extra && !nGap ? def.extra({ ev, vals, ctx:{ editing, ref:R, sl, setSize:(ser,size)=>{ if(!editing) return; setVals(v=>({ ...v, pd_series:ser, pd_size:size })); touch(); }, sendNote:sendSizeNote } }) : null,
+      h("details",{style:{margin:"0 12px 12px",border:"1px solid #c9d6ea",borderRadius:8}},
+        h("summary",{style:{padding:"7px 10px",cursor:"pointer",fontWeight:700,fontSize:13,color:BL.dk,background:"#f5f8fd"}},"Calculation steps — formula and result per step"),
+        h("div",{style:{overflowX:"auto",padding:"4px 8px"}}, h("table",{style:{borderCollapse:"collapse",width:"100%"}}, h("thead",null,h("tr",null,th("Step"),th("Formula / clause"),th("Result","right"))), h("tbody",null,stRows)))),
       cur==="pd" && CW_PD && CW_PD.cvErr ? h("div",{style:{margin:"0 12px 12px",color:colors.danger,fontSize:12.5}},"The Cv table could not be read — run the SQL structure_cv_table_2026-12-16.sql. ("+CW_PD.cvErr+")") : null,
       cur==="pd" && !CW_PD ? h("div",{style:{margin:"0 12px 12px",color:colors.muted,fontSize:12.5}},"Loading the item, Cv table and screen specs…") : null);
   }
@@ -65949,7 +66016,7 @@ function CalcWorkbench({ user, start }){
     h("div",{style:cwStyles.card}, strip, msgBox,
       companies.length>1 ? h("div",{style:{padding:"6px 12px 0",fontSize:12,color:colors.muted}},"Letterhead: ",h("select",{value:companyId,onChange:e=>setCompanyId(e.target.value),style:{...inputStyle,width:"auto",padding:"3px 6px",fontSize:12}}, companies.map(c=>h("option",{key:c.id,value:c.id},c.company_name)))) : null,
       h("div",{style:{display:"flex",alignItems:"stretch",marginTop:8,borderTop:"1px solid "+colors.border}}, side,
-        h("div",{style:{flex:"1 1 auto",minWidth:0}}, head, itemLine, body)),
+        h("div",{style:{flex:"1 1 auto",minWidth:0,overflowX:"hidden"}}, head, itemLine, body)),
       cart),
     preview ? h(CwPrintPreview,{ html:preview.html, title:preview.title, onClose:()=>setPreview(null) }) : null,
     letter ? h(CwPrintPreview,{ html:letter.html, title:"Data-required letter "+letter.docNo, onClose:()=>setLetter(null),
@@ -68368,6 +68435,7 @@ function App() {
   if(tab==="svc_po" && accTabMode==="none") accTabMode = "view";   // 2026-12-15T12:00:00Z: the screen checks its own posts   // 2026-12-15T10:00:00Z: the screen checks its own posts
   if(tab==="imt_units" && accTabMode==="none") accTabMode = "view";
   if((tab==="orders_money" || OM_KEYS.includes(tab)) && accTabMode==="none") accTabMode = "full";
+  if(["dash_overview","att_insights","activity_today"].includes(tab) && accTabMode==="none") accTabMode = "view";   // 2026-12-16T10:00:00Z: the screens check who may see them
   if(MFG_KEYS.includes(tab) && accTabMode==="none") accTabMode = "full";   // 2026-11-15T20:00:00Z: the Production screens check their own posts   // 2026-11-15T11:00:00Z: the screen checks its own posts
   if((tab==="os_std_days" || tab==="os_golive" || tab==="sales_desk" || tab==="my_plan" || tab==="followup_log" || tab==="order_review" || tab==="approvals" || tab==="my_day" || tab==="ship_awaited" || tab==="os_stale" || tab==="save_fails" || tab==="integrity_log" || tab==="att_hub" || tab==="hr_pay" || tab==="hr_home" || tab==="dr_wall" || tab==="att_grid" || tab==="ma_adds") && accTabMode==="none") accTabMode = "view";   // the screens check their own rights   // Build 2: the screens check their own rights
   if((tab==="imt_overrun" || tab==="sp_report" || tab==="sp_report_st") && accTabMode==="none") accTabMode = "view";   // Part B: the screens check their own access   // 2026-11-12: Unit tracker — the screen checks its own access   // 2026-11-03T07:00:00Z: the screen checks its own access
@@ -68560,6 +68628,7 @@ function App() {
     tab==="qc_serial_start"?h(ImtSerialSwitchScreen,{user}):
     tab==="stock_board"?h(StockOrdersBoard,{user:uTab,masterData,sessionCompany}):   // 347
     tab==="os_reports"?h(OrderStatusBoard,{key:"osrep",user:uTab,sessionCompany,startView:"report"}):
+    tab==="dash_overview"?h(DashOverview,{user:uTab,onGo:pickTab}): tab==="att_insights"?h(AttInsightsScreen,{user:uTab}): tab==="activity_today"?h(ActivityTodayScreen,{user:uTab}):   // 2026-12-16T10:00:00Z
     tab==="os_insights"?h(InsightsScreen,{user:uTab,onOpenContract:openContract}):
     (tab==="orders_money" || OM_KEYS.includes(tab))?h(OrdersMoneyScreen,{user,start:tab}):
     tab==="fg_stock"?h(FgScreen,{user}): tab==="mfg_cards"?h(MfgCardsScreen,{user}): tab==="mfg_floor"?h(MfgFloorScreen,{user}): tab==="prod_review"?h(ProdReviewScreen,{user}): tab==="mfg_report"?h(MfgReportScreen,{user}): tab==="mfg_dash"?h(MfgDashScreen,{user}): tab==="mfg_templates"?h(MfgTemplatesScreen,{user}): tab==="mfg_slno_tpl"?h(RcSlnoTplScreen,{user}): tab==="mfg_models"?h(MfgModelsScreen,{user}):   // 2026-11-15T20:00:00Z: Manufacturing
@@ -68735,13 +68804,13 @@ function App() {
     tab==="my_signature"?h(MySignatureScreen,{user}):
     tab==="company_config"?h(CompanyConfigScreen,{user}):
     tab==="myday_history" && myDayHistory ? h(FollowupHistoryScreen,{scope:myDayHistory.scope, value:myDayHistory.value, user, onBack:openMyDay}) :   // 146
-    tab==="home"?h("div",{style:{padding:"60px 24px",textAlign:"center"}},
+    tab==="home"?h(DashHome,{user:uTab,onGo:pickTab,fallback:h("div",{style:{padding:"60px 24px",textAlign:"center"}},   // 2026-12-16T10:00:00Z: Overview is Home for Super Admins and heads of department
       h(MyDayHomeBox,{data:myDay,isSales:isFseOrTelecaller,hasEmp:myDayHasEmp,onOpen:openMyDay}),   // 146
       sessionCompany?.logo_data
         ? h("img",{src:sessionCompany.logo_data,alt:sessionCompany.company_name||"Company logo",style:{height:64,width:"auto",objectFit:"contain",marginBottom:14}})
         : h("div",{style:{fontSize:12,color:colors.mutedLight,marginBottom:14}},"Authored by K.Bala Boopathy"),
       h("div",{style:{fontSize:11,color:colors.mutedLight}},"Pick Quotes from Sales, or Engineering Calc above, to get started.")
-    ):
+    )}):
     tab==="quote_status_tbl"?h(QuoteStagesMaster,{user:uTab}):
     (tab!=="estimator" && tab!=="home"?h(MasterEditor,{tableKey:tab,key:tab,user:uTab}):null))
   );
@@ -77641,6 +77710,17 @@ function hwTop(win, fn, n){ const t = Date.now()-win, by = {}; for(let i=HW.log.
   return Object.entries(by).sort((a,b)=>b[1]-a[1]).slice(0, n||8).map(([k,c])=>{ const i = k.lastIndexOf("|"); return [k.slice(0,i), k.slice(i+1), c]; }); }
 const HW_Q = (()=>{ try{ return JSON.parse(localStorage.getItem("hw_queue")||"[]"); }catch(e){ return []; } })();
 function hwSaveQ(){ try{ localStorage.setItem("hw_queue", JSON.stringify(HW_Q.slice(-10))); }catch(e){} }
+// 2026-12-16T09:00:00Z INCIDENTS: before "Database not answering" / "Sign-in failing", the app asks the database once itself (12 s);
+// the alarm is raised only if that check fails too. A check that answers means the trouble was on this computer (sleep, Wi-Fi).
+let HW_CONF = false;
+function hwConfirm(kind, title, message, todo, details){
+  if(HW_CONF) return; HW_CONF = true;
+  (async()=>{ let ok = false; try{ const ctl = new AbortController(); const tm = setTimeout(()=>ctl.abort(), 12e3);
+      const r = await fetch(SUPABASE_URL+"/rest/v1/rpc/app_now", { method:"POST", headers:{ apikey:SUPABASE_KEY, Authorization:"Bearer "+SUPABASE_KEY, "Content-Type":"application/json" }, body:"{}", signal:ctl.signal, cache:"no-store" });
+      clearTimeout(tm); ok = r.status>0 && r.status<500; }catch(e){ ok = false; }
+    if(ok){ HW.log.forEach(x=>{ if(x.st===0) x.ign = true; }); }
+    else if(navigator.onLine!==false) hwRaise(kind, title, message+" The app's own check of the database did not answer either.", todo, { ...(details||{}), confirmed:true });
+    HW_CONF = false; })(); }
 function hwRaise(kind, title, message, todo, details){
   try{ const k = "hw_last_"+kind; const last = Number(localStorage.getItem(k)||0); if(Date.now()-last < HW_T.cool) return; localStorage.setItem(k, String(Date.now())); }catch(e){}
   const u = hwMe(); const inc = { kind, title, message, todo, details:details||{}, raised_by:(u && (u.employee_name||u.username)) || "", raised_at:new Date().toISOString(), screen:String(window.__curTab||"") };
@@ -77682,11 +77762,11 @@ if(!window.__hwActsWired){ window.__hwActsWired = true; window.__hwActs = [];   
   try{ document.addEventListener("pointerdown", act, true); document.addEventListener("keydown", (e)=>{ if(e.key==="Enter" || e.key==="Tab") act(); }, true); }catch(e){} }
 function hwCheck(){
   try{ const up = Date.now()-HW.born;
-    const fails = hwRecent(HW_T.dbWin, x=>(x.st===0 || x.st>=500) && x.tbl!=="app_incident_tbl"), slow = hwSlow();
-    if(fails >= HW_T.dbFail || slow >= HW_T.slowN) hwRaise("db", "Database not answering", fails+" request"+(fails===1?"":"s")+" timed out or failed in the last 2 minutes"+(slow?" · "+slow+" still waiting over 25 s":"")+". Users may be stuck, including on “Signing in…”.",
+    const fails = hwRecent(HW_T.dbWin, x=>((x.st===0 && !x.ign) || x.st>=500) && x.tbl!=="app_incident_tbl"), slow = hwSlow();
+    if((fails >= HW_T.dbFail || slow >= HW_T.slowN) && navigator.onLine!==false && document.visibilityState!=="hidden") hwConfirm("db", "Database not answering", fails+" request"+(fails===1?"":"s")+" timed out or failed in the last 2 minutes"+(slow?" · "+slow+" still waiting over 25 s":"")+". Users may be stuck, including on “Signing in…”.",
       "Open Supabase › your project. If it is not Healthy: Project Settings › General › Restart project. Then check the CPU and connections.", { fails, slow, top:hwTop(HW_T.dbWin, x=>x.st===0 || x.st>=500) });
-    const lf = hwRecent(HW_T.loginWin, x=>(x.tbl==="app_users" || x.tbl==="token") && (x.st===0 || x.st>=500));
-    if(lf >= HW_T.loginN) hwRaise("login", "Sign-in failing", lf+" sign-in requests failed in the last 5 minutes.", "Check Supabase is Healthy; restart the project if not.", { lf });
+    const lf = hwRecent(HW_T.loginWin, x=>(x.tbl==="app_users" || x.tbl==="token") && ((x.st===0 && !x.ign) || x.st>=500));
+    if(lf >= HW_T.loginN && navigator.onLine!==false && document.visibilityState!=="hidden") hwConfirm("login", "Sign-in failing", lf+" sign-in requests failed in the last 5 minutes.", "Check Supabase is Healthy; restart the project if not.", { lf });
     const storm = hwTop(HW_T.stormWin, x=>x.st>=400 && x.st<500 && x.tbl!=="app_incident_tbl", 5).filter(r=>r[2] >= HW_T.stormN);
     if(storm.length) hwRaise("storm", "Error storm", "The same request failed "+storm[0][2]+" times in 10 minutes: "+storm[0][0]+" ("+storm[0][1]+").", "No restart needed. Send the incident report to Claude — it names the failing request so it can be fixed.", { top:storm });
     const n60 = hwRecent(60e3), nPrev = hwRecent(120e3) - n60;
@@ -77842,6 +77922,27 @@ function IncidentPanel({ user }){
       setBulkMsg("✓ "+n+" incident"+(n===1?"":"s")+" marked seen"); setBulkNote(""); await load();
       try{ window.dispatchEvent(new CustomEvent("flo-incident")); }catch(e){} }
     catch(e){ setBulkMsg("✗ "+(e.message||e)); } finally{ setBulkBusy(false); } };
+  // 2026-12-16T09:00:00Z INCIDENTS: the causes found on 16 Dec 2026, written on every incident raised before this build (Incident watch only)
+  const INC_CAUSE = {
+    db:"Cause found 16-12-2026: requests left unanswered while the computer slept, the Wi-Fi dropped or the tab was closing were counted as database failures — the database was up. Fixed in 2026-12-16T09:00:00Z: those are ignored and the app checks the database itself before raising the alarm.",
+    login:"Cause found 16-12-2026: sign-in requests left unanswered while the computer slept or the Wi-Fi dropped were counted as failures. Fixed in 2026-12-16T09:00:00Z (ignored; the app checks the database before raising).",
+    loop:"Cause found 16-12-2026: screens re-reading on timers and masters read again and again. Fixed in the 10 Dec 2026 builds (no timed refreshes, kept look-ups) — none since 10 Dec.",
+    heavy:"Cause found 16-12-2026: OA / quote screens read the whole quote again for every Sl No (6 reads per Sl No), and the same read was repeated within seconds. Fixed in 2026-12-16T09:00:00Z (quote read once; identical reads within 5 s shared).",
+    storm:"Cause found 16-12-2026: one read failing over and over (contract register, HR requests, grades). Fixed in earlier builds (HR home error storm 4 Dec, grade merge 6 Dec)." };
+  const [cMsg,setCMsg] = useState(""); const [cBusy,setCBusy] = useState(false);
+  const causeAll = async()=>{ setCBusy(true); setCMsg("");
+    try{ const cut = "2026-12-16T03:30:00Z"; const list = [];
+      for(let f=0; f<5000; f+=1000){ const { data, error } = await SV_RAW_FROM("app_incident_tbl").select("id,kind,details,seen_by,seen_at").lt("raised_at",cut).order("id",{ ascending:true }).range(f,f+999); if(error) throw error; list.push(...(data||[])); if(!data || data.length<1000) break; }
+      const todo = list.filter(x=>!hwSeenByWatch(x));
+      if(!todo.length){ setCMsg("Nothing to mark — every incident before this build is already seen."); return; }
+      if(!confirm("Write the cause found on 16 Dec 2026 on "+todo.length+" incident"+(todo.length===1?"":"s")+" raised before this build, and mark them seen by "+me+"?\n\nNothing is deleted.")) return;
+      const at = new Date(nowS()).toISOString(); let n = 0;
+      for(const x of todo){ const t = INC_CAUSE[x.kind] || "Reviewed 16-12-2026 with the other incidents — no fault left open."; const det = { ...(x.details||{}), action:t, action_by:me, action_at:at };
+        const { error: e2 } = await SV_RAW_FROM("app_incident_tbl").update({ seen_by:me, seen_at:at, details:det }).eq("id",x.id); if(!e2) n++; if(n%50===0) setCMsg("Marking… "+n+" of "+todo.length); }
+      try{ await logAudit("UPDATE","app_incident_tbl","bulk","Incidents before 2026-12-16T09:00:00Z marked seen with their causes ("+n+")", me); }catch(e){}
+      setCMsg("✓ "+n+" incident"+(n===1?"":"s")+" marked seen with their cause"); await load();
+      try{ window.dispatchEvent(new CustomEvent("flo-incident")); }catch(e){} }
+    catch(e){ setCMsg("✗ "+(e.message||e)); } finally{ setCBusy(false); } };
   const td = { padding:"6px 8px", borderTop:"1px solid "+colors.border, fontSize:12.5, verticalAlign:"top" };
   if(daily) return h("div",null, h("button",{ "data-svnolock":"1", onClick:()=>setDaily(false), style:{ ...btnSmall, marginBottom:8 } }, "← Back to incidents"), h(IdpFolder));   // 2026-12-15T04:00:00Z
   if(!rows) return h("div",{ style:{ color:colors.muted } }, "Loading…");
@@ -77858,6 +77959,10 @@ function IncidentPanel({ user }){
       h("input",{ value:bulkNote, onChange:e=>{ setBulkNote(e.target.value); setBulkMsg(""); }, placeholder:"e.g. DB stalls — fixed in build 2026-12-09T13:00:00Z", style:{ ...inputStyle, flex:1, minWidth:260, padding:"5px 7px", fontSize:12.5 } }),
       h("button",{ "data-svnolock":"1", "data-testid":"inc-bulk-btn", disabled:bulkBusy || /^✓/.test(bulkMsg), onClick:seenAll, style:{ ...btnSmall, borderColor:"#c9372c", color:"#c9372c", fontWeight:700 } }, bulkBusy ? "Marking…" : "Mark all recovered as seen"),
       bulkMsg ? h("span",{ style:{ fontSize:11.5, color:/^✓/.test(bulkMsg)?"#0f6b4f":(/^✗/.test(bulkMsg)?colors.danger:colors.muted) } }, bulkMsg) : null) : null,
+    watch ? h("div",{ "data-testid":"inc-cause", style:{ display:"flex", gap:8, alignItems:"center", flexWrap:"wrap", marginBottom:8, padding:"7px 10px", background:"#eef7f2", border:"1px solid #b9dcc8", borderRadius:6 } },
+      h("span",{ style:{ fontSize:12.5 } }, h("b",null,"Incidents before 16 Dec 2026:"), " the causes are found and fixed (database alarms = computers asleep / Wi-Fi; heavy screens = the quote read per Sl No)."),
+      h("button",{ "data-svnolock":"1", "data-testid":"inc-cause-btn", disabled:cBusy || /^✓/.test(cMsg), onClick:causeAll, style:{ ...btnSmall, borderColor:"#0f6b4f", color:"#0f6b4f", fontWeight:700 } }, cBusy ? "Marking…" : "Write the causes and mark them seen"),
+      cMsg ? h("span",{ style:{ fontSize:11.5, color:/^✓/.test(cMsg)?"#0f6b4f":(/^✗/.test(cMsg)?colors.danger:colors.muted) } }, cMsg) : null) : null,
     h("div",{ style:{ overflowX:"auto" } }, h("table",{ style:{ borderCollapse:"collapse", width:"100%", background:"#fff", border:"1px solid "+colors.border } },
       h("thead",null, h("tr",null, ["Raised","Incident","Raised in","Seen by","What was done",""].map((x,i)=>h("th",{ key:i, style:{ ...td, background:"#f4f2ea", color:colors.text, textAlign:"left", fontSize:12 } }, x)))),
       h("tbody",null, rows.map(x=>{ const d = x.details||{}; const ok = hwSeenByWatch(x);
@@ -78657,9 +78762,12 @@ const PBC_SPEC_FAM = ["FAST","PIPE","PLATE","BAR","FIT","FLG","FORG","CAST","SCR
 const PBC_GRADE_FAM = ["FAST","PIPE","PLATE","BAR","FIT","FLG","FORG","CAST","SCRN","MACH"];
 const brErrMissing = (e)=> /buy_rule_tbl|relation|schema cache|does not exist|column .*buy/i.test(String((e&&e.message)||e||""));
 const brK = (s)=> String(s||"").trim().toLowerCase();
-let BR_CACHE = null;
+let BR_CACHE = null; let BR_INF = null;   // 2026-12-16T09:00:00Z INCIDENTS: callers at the same moment share one read
 async function brLoad(force){
   if(BR_CACHE && !force) return BR_CACHE;
+  if(BR_INF && !force) return BR_INF;
+  BR_INF = brLoad0(); try{ return await BR_INF; } finally { BR_INF = null; } }
+async function brLoad0(){
   const [r, s] = await Promise.all([ sb.from("buy_rule_tbl").select("*"), sb.from("materials_shape").select("*") ]);   // 2026-12-06T16:00:00Z: * → grade_needed when the column is there
   if(r.error) return { missing: brErrMissing(r.error), err:r.error.message, rules:new Map(), fam:new Map(), rows:[], gn:new Map() };
   const fam = new Map((((s&&s.data)||[])).map(x=>[brK(x.shape), x.qc_family||""]));
@@ -104698,6 +104806,358 @@ function AttGridScreen({ user, company, only }){
           r.cells.map(c=>h("td",{key:c.day,"data-testid":"att-cell","data-day":c.day,"data-s":c.s,onClick:()=>c.s!=="O" && c.s!=="F" && c.s!=="X" && fixDay(r, c),title:ATT_ST[c.s].l+(c.hol?" — "+c.hol:"")+(c.fix?" · corrected by "+c.fix.by_name+": "+c.fix.reason+" (was "+ATT_ST[c.fix.was]?.l+")":""),
             style:{textAlign:"center",borderTop:"1px solid #f0efe8",borderLeft:"1px solid #f6f5ef",background:ATT_ST[c.s].b,color:ATT_ST[c.s].c,fontWeight:700,cursor:canFix&&c.s!=="O"&&c.s!=="F"?"pointer":"default",outline:c.fix?"1.5px solid "+pal.p:"none",outlineOffset:-2}}, c.s==="F"||c.s==="X"?"":c.s==="O"?"·":c.s)),
           ["P","M","A","L"].map(k=>h("td",{key:k,style:{textAlign:"center",borderTop:"1px solid #f0efe8",fontWeight:700,color:ATT_ST[k].c,padding:"0 6px"}},r.sum[k]))))))));
+}
+
+// ===================================================================================================================
+// 2026-12-16T10:00:00Z — 📊 DASHBOARDS. One menu for every dashboard (one place). New: Overview (Home for Super Admins and
+// heads of department), 📈 Attendance insights, Today — what happened. Super Admins see the company; a head of department
+// (by post) sees their own department. Everything reads what the app already holds; loads on open and ↻ Refresh only.
+const DASH_BL = { dk:"#123a73", md:"#1f5fbf", bd:"#c9d6ea", bg:"#eef3fa", ln:"#eef2f8" };
+const DASH_FEED_KIND = [
+  ["Sales",/^(estimate|quote|enquiry|contact|customer|crm|sales_|followup|advance_follow|legacy_quotes|price_basis|extra_price)/],
+  ["Orders",/^(sale_order|contract_|so_|order_|work_order|delivery_|go_ahead|key_order|kickoff|release_pack)/],
+  ["Purchase",/^(po_|purchase|vendor|proc_|material_rate|price_check|apr_rate|buy_rule|master_req|pr_tbl)/],
+  ["Stores",/^(grn_|inv_|stock_|gate_pass|tag_register|fg_)/],
+  ["Production",/^(route_|mfg|bom|prod_|plan_|dc_|despatch|production)/],
+  ["QC",/^(qc_|ncr|mtc|contract_mtc)/],
+  ["Accounts",/^(acc_|invoice|proforma|pay_|receipt|legacy_bill|direct_invoice|advance_register|ebrc|gst_)/],
+  ["Documents",/^(universal_document|doc_|document_|crs|quote_document|zoho_doc)/],
+  ["HR",/^(hr_|att_|employee|cal_|daily_post|kpi_|training)/],
+  ["Design",/^(eng_calc|cv_table|model_tbl|material_spec|grade_tbl|materials_shape|davit|datasheet|calc_)/] ];
+const dashFeedKind = (t)=>{ const x = String(t||""); const m = DASH_FEED_KIND.find(([,re])=>re.test(x)); return m ? m[0] : "Other"; };
+// the feed kinds a head of department sees, from their department names
+function dashKindsForDepts(depts){ const s = new Set(); (depts||[]).forEach(d=>{ const x = String(d||"");
+    if(/sales|market/i.test(x)) { s.add("Sales"); s.add("Orders"); } if(/purchase/i.test(x)) s.add("Purchase"); if(/store/i.test(x)) s.add("Stores");
+    if(/production|factory|fabric|machin/i.test(x)) { s.add("Production"); s.add("Stores"); } if(/^\s*qc|quality/i.test(x)) s.add("QC");
+    if(/account|finance/i.test(x)) { s.add("Accounts"); s.add("Orders"); } if(/document/i.test(x)) { s.add("Documents"); s.add("Orders"); }
+    if(/hr|human|admin/i.test(x)) s.add("HR"); if(/design|estimation/i.test(x)) { s.add("Design"); s.add("Sales"); } }); return s; }
+const dashIst = (ts)=>{ const t = new Date(ts).getTime(); if(!isFinite(t)) return ""; return new Date(t+330*60000).toISOString(); };
+const dashHm = (ts)=> dashIst(ts).slice(11,16);
+const dashToday = ()=> dashIst(Date.now()).slice(0,10);
+const dashIstStart = (day)=> new Date(day+"T00:00:00+05:30").toISOString();
+const dashMoney = (v, ccy)=>{ const n = Number(v)||0; const c = String(ccy||"INR").toUpperCase();
+  if(c==="INR"){ if(Math.abs(n)>=1e7) return "₹"+(n/1e7).toFixed(2)+" Cr"; if(Math.abs(n)>=1e5) return "₹"+(n/1e5).toFixed(1)+" L"; return "₹"+Math.round(n).toLocaleString("en-IN"); }
+  return c+" "+Math.round(n).toLocaleString("en-IN"); };
+const dashMoneyList = (m)=>{ const ks = Object.keys(m||{}).filter(k=>Math.abs(m[k])>0.5).sort((a,b)=>a==="INR"?-1:b==="INR"?1:a.localeCompare(b)); return ks.length ? ks.map(k=>dashMoney(m[k],k)).join(" + ") : "—"; };
+function DashTile({ l, v, s, tone, onClick, testid }){
+  return h("div",{ "data-dashtile":testid||l, onClick, title:onClick?"Open":"", style:{ background:"#fff", border:"1px solid "+DASH_BL.bd, borderLeft:tone ? "4px solid "+(tone==="red"?"#c0392b":tone==="amb"?"#e0a100":"#0f6e56") : "1px solid "+DASH_BL.bd, borderRadius:10, padding:"9px 11px", cursor:onClick?"pointer":"default", minWidth:0 } },
+    h("div",{ style:{ fontSize:11, color:"#5b6b80", textTransform:"uppercase", letterSpacing:".04em" } }, l),
+    h("div",{ style:{ fontSize:20, fontWeight:700, color:DASH_BL.dk, margin:"2px 0", overflowWrap:"anywhere" } }, v),
+    s ? h("div",{ style:{ fontSize:11.5, color:"#5b6b80" } }, s) : null);
+}
+const dashGrid = (kids)=> h("div",{ style:{ display:"grid", gridTemplateColumns:"repeat(auto-fill,minmax(170px,1fr))", gap:10 } }, kids);
+const dashCard = (title, sub, body, extra)=> h("div",{ style:{ background:"#fff", border:"1px solid "+DASH_BL.bd, borderRadius:10, padding:"10px 12px", marginTop:12, ...(extra||{}) } },
+  h("div",{ style:{ display:"flex", justifyContent:"space-between", gap:8, marginBottom:6 } }, h("b",{ style:{ color:DASH_BL.dk, fontSize:13 } }, title), sub ? h("span",{ style:{ fontSize:11.5, color:"#5b6b80" } }, sub) : null), body);
+// ---- the feed (today, from the audit log) ----
+async function dashFeedLoad(day){
+  const { data, error } = await sb.from("audit_log").select("id,action,table_name,record_id,record_summary,performed_by,performed_at").gte("performed_at", dashIstStart(day)).lt("performed_at", dashIstStart(calAdd(day,1))).order("performed_at",{ ascending:false }).limit(600);
+  if(error) throw error;
+  return (data||[]).filter(r=>!/^(app_incident_tbl|notifications_tbl|login_history|task_log|audit_log)$/.test(r.table_name||"")).map(r=>({ ...r, kind:dashFeedKind(r.table_name) }));
+}
+const DASH_ICON = { Sales:"📤", Orders:"✅", Purchase:"🛒", Stores:"📦", Production:"🔧", QC:"🧪", Accounts:"💰", Documents:"📄", HR:"👤", Design:"📐", Other:"•" };
+function DashFeed({ ctx, kinds, compact }){
+  const [rows,setRows] = useState(null); const [err,setErr] = useState(""); const [k,setK] = useState("All"); const [day,setDay] = useState(dashToday()); const [tick,setTick] = useState(0);
+  useEffect(()=>{ let live = true; setRows(null); dashFeedLoad(day).then(r=>{ if(live) setRows(r); }).catch(e=>{ if(live){ setErr(String(e.message||e)); setRows([]); } }); return ()=>{ live = false; }; },[day, tick]);
+  const mine = (rows||[]).filter(r=> !kinds || kinds.has(r.kind));
+  const chips = ["All", ...Array.from(new Set(mine.map(r=>r.kind)))];
+  const shown = mine.filter(r=>k==="All" || r.kind===k);
+  return h("div",{ "data-dashfeed":"1", style:{ background:"#fff", border:"1px solid "+DASH_BL.bd, borderRadius:10, display:"flex", flexDirection:"column", maxHeight:compact?"calc(100vh / var(--uiz,1) - 170px)":"none", minHeight:240 } },
+    h("div",{ style:{ display:"flex", gap:6, alignItems:"center", padding:"8px 10px", borderBottom:"1px solid "+DASH_BL.bd } },
+      h("b",{ style:{ color:DASH_BL.dk, fontSize:13 } }, day===dashToday() ? "Today — what happened" : "What happened on "+fmtDMY(day)),
+      h("span",{ style:{ fontSize:11.5, color:"#5b6b80" } }, rows ? shown.length+" lines" : ""), h("span",{ style:{ flex:1 } }),
+      h("input",{ type:"date", value:day, max:dashToday(), onChange:e=>setDay(e.target.value||dashToday()), style:{ ...inputStyle, width:140, padding:"3px 6px", fontSize:12 } }),
+      h("button",{ onClick:()=>setTick(t=>t+1), style:{ ...btnSmall, padding:"3px 8px" } },"↻")),
+    h("div",{ style:{ display:"flex", flexWrap:"wrap", gap:4, padding:"6px 10px", borderBottom:"1px solid "+DASH_BL.ln } }, chips.map(c=>h("span",{ key:c, onClick:()=>setK(c), style:{ fontSize:11, borderRadius:10, padding:"1px 8px", cursor:"pointer", border:"1px solid "+DASH_BL.bd, background:k===c?DASH_BL.dk:"#fff", color:k===c?"#fff":DASH_BL.dk } }, c))),
+    err ? h("div",{ style:{ padding:10, color:colors.danger, fontSize:12.5 } }, "Could not read the log: "+err) : null,
+    h("div",{ style:{ overflowY:"auto", flex:1 } }, !rows ? h("div",{ style:{ padding:10, color:"#5b6b80" } },"Reading…") : shown.length ? shown.map(r=>{ const warn = r.action==="DELETE" || /reject|cancel|late|overrun|error/i.test(r.record_summary||"");
+        return h("div",{ key:r.id, "data-dashev":r.kind, style:{ display:"flex", gap:8, padding:"6px 10px", borderBottom:"1px solid "+DASH_BL.ln, background:warn?"#fff8e6":"#fff" } },
+          h("span",{ style:{ fontSize:11, color:"#5b6b80", width:38, flex:"0 0 38px" } }, dashHm(r.performed_at)),
+          h("span",{ style:{ width:20, flex:"0 0 20px", textAlign:"center" } }, warn ? "⚠" : (DASH_ICON[r.kind]||"•")),
+          h("div",{ style:{ minWidth:0 } }, h("div",{ style:{ fontSize:12.5, overflowWrap:"anywhere" } }, (r.action==="DELETE"?"Deleted — ":"")+String(r.record_summary||r.table_name||"").slice(0,220)),
+            h("div",{ style:{ fontSize:11, color:"#5b6b80" } }, (r.performed_by||"")+" · "+r.kind))); })
+        : h("div",{ style:{ padding:10, color:"#5b6b80", fontSize:12.5 } }, "Nothing logged yet"+(kinds?" for your department":"")+".")));
+}
+// ---- Overview ----
+async function dashOverviewLoad(){
+  const today = dashToday(), mon = today.slice(0,7), prev = (()=>{ const d = new Date(mon+"-01T12:00:00"); d.setMonth(d.getMonth()-1); return toISODate(d).slice(0,7); })();
+  const out = { mon, prev };
+  try{ const p = await omLoad({ fresh:false }); const pend = p.pend||[], desp = p.desp||[];
+    const sum = (rows, f)=>{ const m = {}; rows.forEach(r=>{ const c = String(r.ccy||"INR").toUpperCase(); m[c] = (m[c]||0) + (Number(f(r))||0); }); return m; };
+    out.pendVal = sum(pend, r=>r.val); out.pendN = new Set(pend.map(r=>r.cn)).size; out.late = new Set(pend.filter(r=>r.late).map(r=>r.cn)).size;
+    out.inProd = new Set(pend.filter(r=>/production|fabric|machin|assembl|paint|test/i.test(String(r.sLabel||""))).map(r=>r.cn)).size;
+    const inMon = (d,m)=> String(d||"").slice(0,7)===m;
+    out.despMon = sum(desp.filter(r=>inMon(r.at,mon)), r=>r.val); out.despPrev = sum(desp.filter(r=>inMon(r.at,prev)), r=>r.val);
+    out.collMon = sum(desp.filter(r=>inMon(r.paidAt,mon)), r=>r.val); out.collPrev = sum(desp.filter(r=>inMon(r.paidAt,prev)), r=>r.val);
+    out.overdue = sum(desp.filter(r=>!r.paidAt && r.due && r.due < today), r=>r.val); out.overdueN = desp.filter(r=>!r.paidAt && r.due && r.due < today).length;
+  }catch(e){ out.omErr = String(e.message||e); }
+  try{ const so = await fetchPagedStrict(()=>sb.from("sale_order_tbl").select("contract_number,status,basis_currency,basis_value,created_at").gte("created_at", prev+"-01T00:00:00"));
+    const live = (so||[]).filter(s=>!/cancel/i.test(s.status||""));
+    const bk = (m)=>{ const r = live.filter(s=>dashIst(s.created_at).slice(0,7)===m); const v = {}; r.forEach(s=>{ const c = String(s.basis_currency||"INR").toUpperCase(); v[c] = (v[c]||0) + (Number(s.basis_value)||0); }); return { n:r.length, v }; };
+    out.booked = bk(mon); out.bookedPrev = bk(prev);
+  }catch(e){ out.soErr = String(e.message||e); }
+  try{ const es = await fetchPagedStrict(()=>sb.from("estimates").select("reference_number,created_at").gte("created_at", prev+"-01T00:00:00"));
+    const cons = new Set(((CW_LISTS && CW_LISTS.contracts)||[]).map(c=>c.ref));
+    const qn = (m)=> new Set((es||[]).filter(e=>dashIst(e.created_at).slice(0,7)===m && !/^\d+$/.test(String(e.reference_number)) && !cons.has(e.reference_number)).map(e=>String(e.reference_number).replace(/-Rev-\d+$/,""))).size;
+    out.quotes = qn(mon); out.quotesPrev = qn(prev);
+  }catch(e){ out.qErr = String(e.message||e); }
+  return out;
+}
+const dashDelta = (a, b, lowGood)=>{ if(b==null || !isFinite(a) || !isFinite(b) || b===0) return ""; const p = Math.round((a-b)/b*100); if(!p) return "same as last month"; return (p>0?"↑ ":"↓ ")+Math.abs(p)+"% vs last month"; };
+const dashSep = (t)=> t ? " · "+t : "";
+const dashTot = (m)=> Object.values(m||{}).reduce((s,v)=>s+(Number(v)||0),0);
+function DashOverview({ user, onGo }){
+  const [ctx,setCtx] = useState(null); const [D,setD] = useState(null); const [A,setA] = useState(null); const [tick,setTick] = useState(0);
+  useEffect(()=>{ calCtx(user, true).then(setCtx); },[user?.id]);
+  useEffect(()=>{ if(!ctx) return; let live = true; setD(null); setA(null);
+    dashOverviewLoad().then(d=>{ if(live) setD(d); });
+    attInsLoad(ctx, dashToday().slice(0,7)).then(a=>{ if(live) setA(a); }).catch(()=>{ if(live) setA({ err:true }); });
+    return ()=>{ live = false; }; },[ctx, tick]);
+  if(!ctx) return h("div",{ style:{ padding:20, color:colors.muted } },"Loading…");
+  const co = ctx.isSA; const kinds = co ? null : dashKindsForDepts(ctx.headDepts);
+  const see = (k)=> co || (kinds && kinds.has(k));
+  if(!co && !ctx.headDepts.length) return h("div",{ style:{ padding:20 } }, "The dashboards are for Super Admins and heads of department.");
+  const go = (k)=> onGo && onGo(k);
+  const t = (props)=> h(DashTile, props);
+  const tiles = [];
+  if(D){
+    if(see("Orders") || see("Sales")){
+      tiles.push(t({ l:"Orders booked", v: D.booked ? dashMoneyList(D.booked.v) : "—", s: D.booked ? D.booked.n+" OA"+(D.booked.n===1?"":"s")+" this month"+dashSep(dashDelta(dashTot(D.booked.v), dashTot(D.bookedPrev.v))) : D.soErr, onClick:()=>go("om_dash"), testid:"booked" }));
+      tiles.push(t({ l:"Quotes made", v: D.quotes!=null ? String(D.quotes) : "—", s: D.quotes!=null ? "this month "+dashSep(dashDelta(D.quotes, D.quotesPrev)) : D.qErr, onClick:()=>go("dashboards"), testid:"quotes" }));
+      tiles.push(t({ l:"Pending order value", v: D.pendVal ? dashMoneyList(D.pendVal) : "—", s: D.pendN!=null ? D.pendN+" contracts open" : D.omErr, onClick:()=>go("om_pend"), testid:"pending" }));
+      tiles.push(t({ l:"Late orders", v: D.late!=null ? String(D.late) : "—", s:"past the committed date", tone: D.late ? "red" : "grn", onClick:()=>go("om_pend"), testid:"late" }));
+    }
+    if(see("Production")) tiles.push(t({ l:"In production", v: D.inProd!=null ? D.inProd+" contracts" : "—", s:"at a production stage on Order Status", onClick:()=>go("mfg_dash"), testid:"prod" }));
+    if(see("Orders") || see("Production") || see("Accounts")) tiles.push(t({ l:"Despatched", v: D.despMon ? dashMoneyList(D.despMon) : "—", s:"this month "+dashSep(dashDelta(dashTot(D.despMon), dashTot(D.despPrev))), onClick:()=>go("om_desp"), testid:"desp" }));
+    if(see("Accounts")){
+      tiles.push(t({ l:"Collected", v: D.collMon ? dashMoneyList(D.collMon) : "—", s:"this month "+dashSep(dashDelta(dashTot(D.collMon), dashTot(D.collPrev))), tone:"grn", onClick:()=>go("om_coll"), testid:"coll" }));
+      tiles.push(t({ l:"Overdue (despatched, not paid)", v: D.overdue ? dashMoneyList(D.overdue) : "—", s:(D.overdueN||0)+" lots past their due date", tone: D.overdueN ? "red" : "grn", onClick:()=>go("om_coll"), testid:"overdue" }));
+    }
+    if(see("Purchase")) tiles.push(t({ l:"Purchase", v:"Insights", s:"open POs, late lines, plans", onClick:()=>go("pur_insights"), testid:"pur" }));
+  }
+  if(A && !A.err){ const T = A.today || {};
+    tiles.push(t({ l:"Present today"+(co?"":" (your team)"), v:(T.present||0)+" / "+(T.head||0), s:(T.late||0)+" late · "+(T.absent||0)+" absent · avg IN "+(T.avgIn||"—"), tone:T.absent?"amb":"grn", onClick:()=>go("att_insights"), testid:"att" })); }
+  return h("div",{ "data-dashov":"1", style:{ padding:"10px 14px", background:DASH_BL.bg, minHeight:"60vh" } },
+    h("div",{ style:{ display:"flex", gap:8, alignItems:"center", marginBottom:10, flexWrap:"wrap" } },
+      h("div",{ style:{ fontSize:17, fontWeight:700, color:DASH_BL.dk } }, co ? "Dashboard — company" : "Dashboard — "+ctx.headDepts.join(", ")),
+      h("span",{ style:{ fontSize:12, color:"#5b6b80" } }, (D?D.mon:"")+" · loads on open and ↻ Refresh"), h("span",{ style:{ flex:1 } }),
+      h("button",{ "data-dashref":"1", onClick:()=>{ try{ OM_CACHE = null; }catch(e){} rcBust("*", true); setTick(x=>x+1); }, style:btnSmall },"↻ Refresh")),
+    h("div",{ style:{ display:"grid", gridTemplateColumns:"minmax(0,1fr) 360px", gap:12 }, className:"dash-ov" },
+      h("div",{ style:{ minWidth:0 } }, !D ? h("div",{ style:{ color:"#5b6b80" } },"Reading the figures…") : dashGrid(tiles),
+        D && D.omErr ? h("div",{ style:{ color:colors.danger, fontSize:12, marginTop:6 } },"Orders & money could not be read: "+D.omErr) : null,
+        dashCard("Dashboards", "open the full screens", h("div",{ style:{ display:"flex", flexWrap:"wrap", gap:6 } },
+          [["dashboards","Sales"],["om_pend","Orders & money"],["mfg_dash","Production"],["pur_insights","Purchase"],["acc_dash","Accounts"],["att_insights","📈 Attendance"],["activity_today","Activity"]].map(([k,l])=>h("button",{ key:k, onClick:()=>go(k), style:{ ...btnSmall, padding:"5px 11px" } }, l))))),
+      h(DashFeed,{ ctx, kinds, compact:true })));
+}
+function DashHome({ user, onGo, fallback }){
+  const [ctx,setCtx] = useState(null);
+  useEffect(()=>{ let live = true; calCtx(user, false).then(c=>{ if(live) setCtx(c); }).catch(()=>{ if(live) setCtx({ isSA:false, headDepts:[] }); }); return ()=>{ live = false; }; },[user?.id]);
+  if(!ctx) return fallback;
+  return (ctx.isSA || (ctx.headDepts||[]).length) ? h(DashOverview,{ user, onGo }) : fallback;
+}
+function ActivityTodayScreen({ user }){
+  const [ctx,setCtx] = useState(null); useEffect(()=>{ calCtx(user, true).then(setCtx); },[user?.id]);
+  if(!ctx) return h("div",{ style:{ padding:20, color:colors.muted } },"Loading…");
+  if(!ctx.isSA && !ctx.headDepts.length) return h("div",{ style:{ padding:20 } },"For Super Admins and heads of department.");
+  return h("div",{ style:{ padding:"10px 14px", background:DASH_BL.bg } }, h(DashFeed,{ ctx, kinds: ctx.isSA ? null : dashKindsForDepts(ctx.headDepts) }));
+}
+// ---- 📈 Attendance insights ----
+const ATT_INS_DEF = { start:"09:00", grace:10, out:"17:30" };
+let ATT_INS_CFG = null;
+async function attInsCfg(force){ if(ATT_INS_CFG && !force) return ATT_INS_CFG;
+  try{ const { data } = await sb.from("hr_settings_tbl").select("cfg").eq("id",1).maybeSingle(); ATT_INS_CFG = { ...ATT_INS_DEF, ...(((data||{}).cfg||{}).att_ins||{}) }; }catch(e){ ATT_INS_CFG = { ...ATT_INS_DEF }; }
+  return ATT_INS_CFG; }
+const attMin = (hm)=>{ const m = String(hm||"").match(/(\d{1,2}):(\d{2})/); return m ? Number(m[1])*60+Number(m[2]) : null; };
+const attHm = (min)=> min==null || !isFinite(min) ? "—" : String(Math.floor(min/60)).padStart(2,"0")+":"+String(Math.round(min%60)).padStart(2,"0");
+async function attInsLoad(ctx, month){
+  const cfg = await attInsCfg();
+  try{ await wdHolLoad(); await attModeLoad(); }catch(e){}
+  const G = await attLoad(ctx, month);
+  const from = G.from, to = G.to, names = G.rows.map(r=>r.e.employee_name);
+  const [punches, marks, logins, us, posts, reqs] = await Promise.all([
+    fetchPagedStrict(()=>sb.from("hr_punch_tbl").select("employee_name,punched_at").gte("punched_at", dashIstStart(from)).lt("punched_at", dashIstStart(calAdd(to,1)))).catch(()=>[]),
+    sb.from("att_mark_tbl").select("employee_name,day,status,in_t,out_t").gte("day",from).lte("day",to).then(r=>r.error?[]:(r.data||[])),
+    fetchPagedStrict(()=>sb.from("login_history").select("username,logged_in_at").eq("status","success").gte("logged_in_at", dashIstStart(from)).lt("logged_in_at", dashIstStart(calAdd(to,1)))).catch(()=>[]),
+    sb.from("app_users").select("id,username,employee_name").then(r=>r.data||[]),
+    sb.from("daily_post_tbl").select("*").gte("report_date",from).lte("report_date",to).then(r=>r.error?[]:(r.data||[])),
+    sb.from("hr_request_tbl").select("employee_name,kind,leave_type,from_date,to_date,days,status").eq("kind","leave").lte("from_date",to).gte("to_date",from).then(r=>r.error?[]:(r.data||[])) ]);
+  const nameSet = new Set(names.map(n=>String(n).toLowerCase()));
+  const uName = new Map(us.filter(u=>u.employee_name).map(u=>[u.username, u.employee_name]));
+  const io = new Map();   // name|day -> { in, out } minutes IST
+  const put = (n, day, min, kindOut)=>{ if(min==null) return; const k = n+"|"+day; const x = io.get(k) || { in:null, out:null };
+    if(kindOut){ x.out = x.out==null ? min : Math.max(x.out, min); } else { x.in = x.in==null ? min : Math.min(x.in, min); x.out = x.out==null ? min : Math.max(x.out, min); } io.set(k, x); };
+  (punches||[]).forEach(p=>{ if(!nameSet.has(String(p.employee_name).toLowerCase())) return; const t = dashIst(p.punched_at); put(p.employee_name, t.slice(0,10), attMin(t.slice(11,16))); });
+  const punched = new Set(Array.from(io.keys()));
+  (logins||[]).forEach(l=>{ const n = uName.get(l.username); if(!n) return; const t = dashIst(l.logged_in_at); const k = n+"|"+t.slice(0,10); if(punched.has(k)) return; const x = io.get(k) || { in:null, out:null }; const m = attMin(t.slice(11,16)); if(x.in==null || m<x.in) x.in = m; io.set(k, x); });
+  (marks||[]).forEach(m=>{ const k = m.employee_name+"|"+String(m.day).slice(0,10); if(m.in_t || m.out_t){ const x = io.get(k) || { in:null, out:null }; const a = attMin(m.in_t), b = attMin(m.out_t); if(a!=null) x.in = a; if(b!=null) x.out = b; io.set(k, x); } });
+  const lateAt = attMin(cfg.start) + Number(cfg.grace||0), outAt = attMin(cfg.out);
+  const today = dashToday();
+  const people = G.rows.map(r=>{ const n = r.e.employee_name; let late = 0, early = 0, inSum = 0, inN = 0, mon = 0, sat = 0, nearHol = 0, half = 0, abs = 0, lv = 0, work = 0, pres = 0;
+    const cells = r.cells; const tracked = !cells.every(c=>c.s==="X");
+    cells.forEach((c,i)=>{ const x = io.get(n+"|"+c.day); const todayIn = c.s==="F" && c.day===today && x && x.in!=null;
+      if((c.s==="F" && !todayIn) || c.s==="X" || c.s==="O") return; work++;
+      const isP = c.s==="P" || c.s==="M" || todayIn; if(isP) pres++;
+      if(isP && x && x.in!=null){ inSum += x.in; inN++; if(x.in > lateAt) late++; if(c.day<today && x.out!=null && x.out!==x.in && outAt!=null && x.out < outAt) early++; }
+      if(c.s==="A"){ abs++; const dw = new Date(c.day+"T12:00:00").getDay(); if(dw===1) mon++; if(dw===6) sat++;
+        const prevO = i>0 && cells[i-1].s==="O" && cells[i-1].hol, nextO = i<cells.length-1 && cells[i+1].s==="O" && cells[i+1].hol; if(prevO || nextO) nearHol++; }
+      if(c.s==="L") lv++; if(c.s==="H"){ half++; lv += 0.5; } });
+    const T = cells.find(c=>c.day===today); const tx = io.get(n+"|"+today);
+    return { n, dept:r.e.department||"—", cat:attCat(r.e), tracked, late, early, avgIn: inN ? inSum/inN : null, inN, mon, sat, nearHol, half, abs, lv, work, pres, M:r.sum.M, P:r.sum.P,
+      todayS: T ? T.s : "", todayIn: tx && tx.in!=null ? tx.in : null, cells }; });
+  // today
+  const tp = people.filter(p=>p.tracked && p.todayS!=="O");
+  const isIn = (p)=> p.todayS==="P" || p.todayS==="M" || (p.todayS==="F" && p.todayIn!=null);
+  const inToday = tp.filter(isIn); const ins = inToday.map(p=>p.todayIn).filter(x=>x!=null);
+  const todayObj = { head:tp.length, present:inToday.length, late:inToday.filter(p=>p.todayIn!=null && p.todayIn>lateAt).length,
+    absent:tp.filter(p=>p.todayS==="A").length, leave:tp.filter(p=>p.todayS==="L"||p.todayS==="H").length, notYet:tp.filter(p=>p.todayS==="F" && p.todayIn==null).length,
+    avgIn: ins.length ? attHm(ins.reduce((s,v)=>s+v,0)/ins.length) : "—" };
+  // daily reports: posted the same day = on time; later = late (needs created_at)
+  const pk = posts.length && ("created_at" in posts[0]);
+  const rep = new Map(); posts.forEach(p=>{ const k = p.employee_name; const x = rep.get(k) || { on:0, late:0 }; const d = String(p.report_date).slice(0,10);
+    if(pk && p.created_at && dashIst(p.created_at).slice(0,10) > d) x.late++; else x.on++; rep.set(k, x); });
+  return { cfg, month, G, people, today:todayObj, lateAt, outAt, reqs, rep, repHasTime:pk };
+}
+function AttInsightsScreen({ user }){
+  const [ctx,setCtx] = useState(null); const [month,setMonth] = useState(dashToday().slice(0,7)); const [D,setD] = useState(null); const [err,setErr] = useState("");
+  const [tab,setTab] = useState("Today"); const [dept,setDept] = useState(""); const [sortK,setSortK] = useState("late"); const [tick,setTick] = useState(0);
+  const [trend,setTrend] = useState(null); const [cfgEd,setCfgEd] = useState(null); const [msg,setMsg] = useState(""); const [bal,setBal] = useState(null);
+  useEffect(()=>{ calCtx(user, true).then(setCtx); },[user?.id]);
+  useEffect(()=>{ if(!ctx) return; let live = true; setD(null); setErr(""); attInsLoad(ctx, month).then(d=>{ if(live) setD(d); }).catch(e=>{ if(live) setErr(String(e.message||e)); }); return ()=>{ live = false; }; },[ctx, month, tick]);
+  if(!ctx) return h("div",{ style:{ padding:20, color:colors.muted } },"Loading…");
+  if(!ctx.isSA && !ctx.isHr && !ctx.headDepts.length) return h("div",{ style:{ padding:20 } },"Attendance insights are for HR, Super Admins and heads of department (their own department).");
+  const all = ctx.isSA || ctx.isHr;
+  const P = D ? D.people.filter(p=>!dept || p.dept===dept) : [];
+  const depts = D ? Array.from(new Set(D.people.map(p=>p.dept))).sort() : [];
+  const th = (t, k, al)=> h("th",{ onClick:k?()=>setSortK(k):null, style:{ textAlign:al||"left", fontSize:10.5, textTransform:"uppercase", color:"#5b6b80", padding:"4px 6px", borderBottom:"2px solid "+DASH_BL.bd, cursor:k?"pointer":"default", whiteSpace:"nowrap" } }, t+(k&&sortK===k?" ▾":""));
+  const td = (c, st)=> h("td",{ style:{ padding:"4px 6px", borderBottom:"1px solid "+DASH_BL.ln, fontSize:12.5, ...(st||{}) } }, c);
+  const pill = (t, k)=> h("span",{ style:{ fontSize:11, fontWeight:700, borderRadius:4, padding:"1px 6px", background:k==="bad"?"#fdecea":k==="am"?"#fff1cc":k==="ok"?"#e1f5ee":"#e8edf5", color:k==="bad"?"#c0392b":k==="am"?"#8a5a00":k==="ok"?"#0f6e56":"#5b6b80" } }, t);
+  const T = (props)=> h(DashTile, props);
+  const tracked = P.filter(p=>p.tracked);
+  const sum = (f)=> tracked.reduce((s,p)=>s+(Number(f(p))||0),0);
+  const pct = (()=>{ const w = sum(p=>p.work - p.lv), pr = sum(p=>p.pres); return w>0 ? (pr/w*100) : null; })();
+  let body = null;
+  if(!D) body = err ? h("div",{ style:{ color:colors.danger } }, "Could not read attendance: "+err) : h("div",{ style:{ color:"#5b6b80" } },"Reading punches, log-ins, marks and leave…");
+  else if(tab==="Today"){
+    const tp = P.filter(p=>p.tracked && p.todayS!=="O");
+    const out = tp.filter(p=>p.todayS==="A" || p.todayS==="L" || p.todayS==="H" || (p.todayIn!=null && p.todayIn>D.lateAt) || (p.todayS==="F" && p.todayIn==null));
+    const byD = {}; tp.forEach(p=>{ const x = byD[p.dept] || (byD[p.dept] = { n:0, in:0, late:0, abs:0, ins:[] }); x.n++; if(p.todayS==="P"||p.todayS==="M"||(p.todayS==="F"&&p.todayIn!=null)){ x.in++; if(p.todayIn!=null){ x.ins.push(p.todayIn); if(p.todayIn>D.lateAt) x.late++; } } if(p.todayS==="A") x.abs++; });
+    const t0 = { head:tp.length, present:tp.filter(p=>p.todayS==="P"||p.todayS==="M"||(p.todayS==="F"&&p.todayIn!=null)).length };
+    body = h("div",null, dashGrid([
+        T({ l:"Headcount", v:String(t0.head), s:"tracked, working today" }), T({ l:"Present", v:String(t0.present), s:t0.head?Math.round(t0.present/t0.head*100)+" %":"", tone:"grn" }),
+        T({ l:"Late today", v:String(tp.filter(p=>p.todayIn!=null && p.todayIn>D.lateAt).length), s:"IN after "+attHm(D.lateAt), tone:"amb" }),
+        T({ l:"Absent", v:String(tp.filter(p=>p.todayS==="A").length), tone:"red" }), T({ l:"On leave", v:String(tp.filter(p=>p.todayS==="L"||p.todayS==="H").length) }),
+        T({ l:"Not in yet", v:String(tp.filter(p=>p.todayS==="F" && p.todayIn==null).length), s:"no punch / log-in yet", tone:"amb" }),
+        T({ l:"Average IN", v:(()=>{ const a = tp.map(p=>p.todayIn).filter(x=>x!=null); return a.length ? attHm(a.reduce((s,v)=>s+v,0)/a.length) : "—"; })() }),
+        T({ l:"Not tracked", v:String(P.filter(p=>!p.tracked).length), s:"no IN time kept" }) ]),
+      h("div",{ style:{ display:"grid", gridTemplateColumns:"repeat(auto-fit,minmax(420px,1fr))", gap:12 } },
+        dashCard("By department — today", "present / headcount", h("table",{ style:{ borderCollapse:"collapse", width:"100%" } }, h("thead",null,h("tr",null, th("Department"), th("Present","","right"), th("Late","","right"), th("Absent","","right"), th("Avg IN"))),
+          h("tbody",null, Object.keys(byD).sort().map(d=>{ const x = byD[d]; return h("tr",{ key:d }, td(d), td(x.in+" / "+x.n,{ textAlign:"right" }), td(x.late,{ textAlign:"right" }), td(x.abs,{ textAlign:"right" }), td(x.ins.length?attHm(x.ins.reduce((s,v)=>s+v,0)/x.ins.length):"—")); })))),
+        dashCard("Not in, late or on leave — today", out.length+" people", h("table",{ style:{ borderCollapse:"collapse", width:"100%" } }, h("thead",null,h("tr",null, th("Name"), th("Department"), th("Status"), th("IN"))),
+          h("tbody",null, out.map(p=>h("tr",{ key:p.n }, td(p.n), td(p.dept), td(p.todayS==="A" ? pill("Absent","bad") : (p.todayS==="L"||p.todayS==="H") ? pill(p.todayS==="H"?"Half day leave":"Leave","gr") : p.todayIn!=null ? pill("Late "+(p.todayIn-attMin(D.cfg.start))+" min","am") : pill("Not in yet","am")), td(attHm(p.todayIn)))))))));
+  } else if(tab==="Punctuality"){
+    const rows = tracked.filter(p=>p.inN>0).slice().sort((a,b)=> sortK==="avg" ? (b.avgIn||0)-(a.avgIn||0) : sortK==="early" ? b.early-a.early : sortK==="name" ? a.n.localeCompare(b.n) : b.late-a.late);
+    const ins = tracked.filter(p=>p.avgIn!=null);
+    const dAvg = {}; ins.forEach(p=>{ const x = dAvg[p.dept] || (dAvg[p.dept] = []); x.push(p.avgIn); });
+    body = h("div",null, dashGrid([
+        T({ l:"Average IN", v: ins.length ? attHm(ins.reduce((s,p)=>s+p.avgIn,0)/ins.length) : "—", s:"this period" }),
+        T({ l:"Late days", v:String(sum(p=>p.late)), s:"IN after "+attHm(D.lateAt)+" ("+D.cfg.start+" + "+D.cfg.grace+" min)", tone:"amb" }),
+        T({ l:"Regularly late", v:String(tracked.filter(p=>p.late>=6).length)+" people", s:"late 6 days or more", tone: tracked.some(p=>p.late>=6) ? "red" : "grn" }),
+        T({ l:"Early leavers", v:String(sum(p=>p.early))+" days", s:"OUT before "+D.cfg.out }),
+        T({ l:"Not tracked", v:String(P.filter(p=>!p.tracked).length), s:"no IN time kept" }) ]),
+      h("div",{ style:{ display:"grid", gridTemplateColumns:"repeat(auto-fit,minmax(420px,1fr))", gap:12 } },
+        dashCard("Late days by person", "click a heading to sort", h("div",{ style:{ maxHeight:420, overflowY:"auto" } }, h("table",{ style:{ borderCollapse:"collapse", width:"100%" } }, h("thead",null,h("tr",null, th("Name","name"), th("Department"), th("Avg IN","avg"), th("Late days","late","right"), th("Early out","early","right"), th("Pattern"))),
+          h("tbody",null, rows.map(p=>h("tr",{ key:p.n }, td(p.n), td(p.dept), td(attHm(p.avgIn)), td(h("b",null,p.late),{ textAlign:"right" }), td(p.early,{ textAlign:"right" }), td(p.late>=6?pill("regular","am"):p.late?pill("some","gr"):pill("on time","ok")))))))),
+        dashCard("Average IN time by department", "earliest first", h("table",{ style:{ borderCollapse:"collapse", width:"100%" } }, h("tbody",null,
+          Object.keys(dAvg).map(d=>[d, dAvg[d].reduce((s,v)=>s+v,0)/dAvg[d].length]).sort((a,b)=>a[1]-b[1]).map(([d,v])=>{ const base = attMin(D.cfg.start)-30; const w = Math.max(3, Math.min(100, (v-base)*1.6));
+            return h("tr",{ key:d }, td(d,{ width:"40%" }), td(h("div",{ style:{ height:8, borderRadius:4, background: v>D.lateAt ? "#e0a100" : DASH_BL.md, width:w+"%" } })), td(h("b",null,attHm(v)),{ textAlign:"right", width:60 })); }))))));
+  } else if(tab==="Absence"){
+    const flagsMS = tracked.filter(p=>p.mon+p.sat>=2), flagsH = tracked.filter(p=>p.nearHol>0), flagsHalf = tracked.filter(p=>p.half>=2);
+    const worst = tracked.filter(p=>p.abs||p.lv).sort((a,b)=>(b.abs*2+b.lv)-(a.abs*2+a.lv)).slice(0,25);
+    const days = D.G.days;
+    body = h("div",null, dashGrid([
+        T({ l:"Attendance %", v: pct!=null ? pct.toFixed(1)+" %" : "—", s:"present ÷ working days less leave" }),
+        T({ l:"Absent days", v:String(sum(p=>p.abs)), tone: sum(p=>p.abs) ? "amb" : "grn" }), T({ l:"Leave days", v:String(sum(p=>p.lv)) }),
+        T({ l:"Half days", v:String(sum(p=>p.half)) }), T({ l:"Report missing", v:String(sum(p=>p.M)), s:"logged in, no daily report" }) ]),
+      h("div",{ style:{ marginTop:10 } },
+        flagsMS.length ? h("div",{ style:{ padding:"6px 9px", borderRadius:6, background:"#fff8e6", border:"1px solid #f0d58a", marginBottom:6, fontSize:12.5 } }, "⚠ ", h("b",null,"Monday / Saturday absences: "), flagsMS.map(p=>p.n+" ("+(p.mon?p.mon+" Mon":"")+(p.mon&&p.sat?", ":"")+(p.sat?p.sat+" Sat":"")+")").join(", ")) : null,
+        flagsH.length ? h("div",{ style:{ padding:"6px 9px", borderRadius:6, background:"#fff8e6", border:"1px solid #f0d58a", marginBottom:6, fontSize:12.5 } }, "⚠ ", h("b",null,"Absent next to a holiday: "), flagsH.map(p=>p.n).join(", ")) : null,
+        flagsHalf.length ? h("div",{ style:{ padding:"6px 9px", borderRadius:6, background:"#fff8e6", border:"1px solid #f0d58a", marginBottom:6, fontSize:12.5 } }, "⚠ ", h("b",null,"Repeated half days: "), flagsHalf.map(p=>p.n+" ("+p.half+")").join(", ")) : null,
+        !flagsMS.length && !flagsH.length && !flagsHalf.length ? h("div",{ style:{ fontSize:12.5, color:"#0f6e56" } },"No absence patterns this period.") : null),
+      dashCard("Who was out, day by day", "■ absent · ■ leave · ■ half day — most absent first", h("div",{ style:{ overflowX:"auto" } }, h("table",{ style:{ borderCollapse:"collapse" } },
+        h("thead",null,h("tr",null, th("Name"), days.map(d=>h("th",{ key:d, style:{ fontSize:9, color:"#5b6b80", padding:"0 1px" } }, d.slice(8))), th("Abs","","right"), th("Leave","","right"))),
+        h("tbody",null, worst.map(p=>h("tr",{ key:p.n }, td(p.n,{ whiteSpace:"nowrap" }), p.cells.map(c=>h("td",{ key:c.day, title:c.day+" · "+(ATT_ST[c.s]||{}).l, style:{ width:16, height:16, padding:0, border:"1px solid #fff", background:c.s==="A"?"#e57373":c.s==="L"?"#9fb6d8":c.s==="H"?"#ffd27a":c.s==="O"?DASH_BL.ln:"#fff" } })),
+          td(p.abs,{ textAlign:"right" }), td(p.lv,{ textAlign:"right" }))))))));
+  } else if(tab==="Trends"){
+    const loadTrend = async()=>{ setTrend("busy"); const out = []; const base = new Date(month+"-01T12:00:00");
+      for(let i=5;i>=0;i--){ const d = new Date(base); d.setMonth(d.getMonth()-i); const m = toISODate(d).slice(0,7);
+        try{ const x = await attInsLoad(ctx, m); const tr = x.people.filter(p=>p.tracked && (!dept || p.dept===dept)); const w = tr.reduce((s,p)=>s+p.work-p.lv,0), pr = tr.reduce((s,p)=>s+p.pres,0);
+          const byD = {}; x.people.filter(p=>p.tracked).forEach(p=>{ const y = byD[p.dept] || (byD[p.dept] = { w:0, pr:0, late:0, n:0 }); y.w += p.work-p.lv; y.pr += p.pres; y.late += p.late; y.n++; });
+          out.push({ m, pct: w>0 ? pr/w*100 : null, late: tr.reduce((s,p)=>s+p.late,0), byD }); }catch(e){ out.push({ m, pct:null, late:null, byD:{} }); } }
+      setTrend(out); };
+    const lineSvg = (vals, labels, fmt)=>{ const W = 560, H = 150, Pd = 26; const ok = vals.filter(v=>v!=null); if(!ok.length) return h("div",{ style:{ color:"#5b6b80" } },"No data");
+      const mn = Math.min(...ok)*0.97, mx = Math.max(...ok)*1.03 || 1; const x = (i)=> Pd + i*(W-2*Pd)/Math.max(1,vals.length-1), y = (v)=> H-Pd-((v-mn)/((mx-mn)||1))*(H-2*Pd);
+      const pth = vals.map((v,i)=> v==null ? "" : (i&&vals[i-1]!=null?"L":"M")+x(i).toFixed(1)+" "+y(v).toFixed(1)).join(" ");
+      return h("svg",{ viewBox:"0 0 "+W+" "+H, width:"100%", height:H }, h("path",{ d:pth, fill:"none", stroke:DASH_BL.md, strokeWidth:2.5 }),
+        vals.map((v,i)=> v==null ? null : h("text",{ key:"v"+i, x:x(i), y:y(v)-6, fontSize:10, textAnchor:"middle", fill:DASH_BL.dk }, fmt(v))),
+        labels.map((l,i)=>h("text",{ key:i, x:x(i), y:H-6, fontSize:10, textAnchor:"middle", fill:"#5b6b80" }, l))); };
+    body = trend==null ? h("div",null, h("div",{ style:{ fontSize:12.5, color:"#5b6b80", marginBottom:8 } },"Trends read six months of attendance — it takes a little while, so it loads only when you ask."), h("button",{ "data-atttrend":"1", onClick:loadTrend, style:btnPrimary },"Load the last 6 months"))
+      : trend==="busy" ? h("div",{ style:{ color:"#5b6b80" } },"Reading six months…")
+      : h("div",null, h("div",{ style:{ display:"grid", gridTemplateColumns:"repeat(auto-fit,minmax(420px,1fr))", gap:12 } },
+          dashCard("Attendance % — 6 months", dept||"all departments", lineSvg(trend.map(t=>t.pct), trend.map(t=>t.m.slice(5)+"/"+t.m.slice(2,4)), v=>v.toFixed(1))),
+          dashCard("Late days per month", dept||"all departments", lineSvg(trend.map(t=>t.late), trend.map(t=>t.m.slice(5)+"/"+t.m.slice(2,4)), v=>String(Math.round(v))))),
+        dashCard("Departments compared — "+month, "", h("table",{ style:{ borderCollapse:"collapse", width:"100%" } }, h("thead",null,h("tr",null, th("Department"), th("People","","right"), th("Attendance %","","right"), th("Late days / person","","right"))),
+          h("tbody",null, Object.entries((trend[trend.length-1]||{}).byD||{}).sort().map(([d,y])=>h("tr",{ key:d }, td(d), td(y.n,{ textAlign:"right" }), td(y.w>0?(y.pr/y.w*100).toFixed(1)+" %":"—",{ textAlign:"right" }), td(y.n?(y.late/y.n).toFixed(1):"—",{ textAlign:"right" })))))));
+  } else if(tab==="Leave"){
+    const lv = (D.reqs||[]).filter(r=>P.some(p=>p.n===r.employee_name));
+    const ap = lv.filter(r=>r.status==="approved"), pend = lv.filter(r=>r.status==="pending");
+    const by = {}; ap.forEach(r=>{ const x = by[r.employee_name] || (by[r.employee_name] = { CL:0, SL:0, EL:0, LOP:0, Other:0 }); const t = /loss of pay/i.test(r.leave_type||"") ? "LOP" : hrpIsCL(r.leave_type) ? "CL" : hrpIsSL(r.leave_type) ? "SL" : /earned|^el\b/i.test(r.leave_type||"") ? "EL" : "Other"; x[t] += Number(r.days)||0; });
+    const L = hrpLv();
+    const loadBal = async()=>{ setBal("busy"); const out = {}; for(const p of P.slice(0,120)){ const e = (ctx.emps||[]).find(x=>x.employee_name===p.n); try{ out[p.n] = await hrpClSl(p.n, e && e.doj, dashToday()); }catch(x){ out[p.n] = null; } } setBal(out); };
+    body = h("div",null, dashGrid([
+        T({ l:"Leave taken", v:String(ap.reduce((s,r)=>s+(Number(r.days)||0),0))+" days", s:"approved requests touching "+month }),
+        T({ l:"Pending approval", v:String(pend.length), tone: pend.length ? "amb" : "grn" }),
+        T({ l:"Loss of pay leave", v:String(ap.filter(r=>/loss of pay/i.test(r.leave_type||"")).reduce((s,r)=>s+(Number(r.days)||0),0))+" days" }) ]),
+      h("div",{ style:{ fontSize:12, color:"#5b6b80", marginTop:8 } }, L.clsl ? "CL "+L.cl_days+" + SL "+L.sl_days+" a service year (payroll rules). " : "CL / SL pools are not used in this company (payroll rules). ", "Earned leave by the Act from "+fmtDMY(L.act_from)+": "+L.el_days+" days after each 12 months, up to "+L.el_cap+"."),
+      L.clsl ? h("div",{ style:{ marginTop:6 } }, bal==null ? h("button",{ onClick:loadBal, style:btnSmall },"Show CL / SL left for each person") : bal==="busy" ? h("span",{ style:{ fontSize:12, color:"#5b6b80" } },"Reading balances…") : null) : null,
+      dashCard("Leave by person — "+month, "approved days", h("table",{ style:{ borderCollapse:"collapse", width:"100%" } }, h("thead",null,h("tr",null, th("Name"), th("Department"), th("CL","","right"), th("SL","","right"), th("EL","","right"), th("LOP","","right"), th("Other","","right"), L.clsl && bal && bal!=="busy" ? th("CL / SL left") : null)),
+        h("tbody",null, Object.keys(by).sort().map(n=>{ const x = by[n]; const p = P.find(q=>q.n===n) || {}; const b = bal && bal!=="busy" ? bal[n] : null;
+          return h("tr",{ key:n }, td(n), td(p.dept||""), td(x.CL,{ textAlign:"right" }), td(x.SL,{ textAlign:"right" }), td(x.EL,{ textAlign:"right" }), td(x.LOP,{ textAlign:"right" }), td(x.Other,{ textAlign:"right" }),
+            L.clsl && bal && bal!=="busy" ? td(b && !b.none && !b.err ? h("span",null, "CL "+b.cl_left+" · SL "+b.sl_left, b.cl_left<=1 ? " " : null, b.cl_left<=1 ? pill("close to running out","am") : null) : "—") : null); })))),
+      pend.length ? dashCard("Waiting for approval", pend.length+" requests", h("table",{ style:{ borderCollapse:"collapse", width:"100%" } }, h("tbody",null, pend.map((r,i)=>h("tr",{ key:i }, td(r.employee_name), td(r.leave_type||"Leave"), td(fmtDMY(r.from_date)+(r.to_date&&r.to_date!==r.from_date?" – "+fmtDMY(r.to_date):"")), td((r.days||"")+" day(s)")))))) : null);
+  } else if(tab==="Daily reports"){
+    const st = P.filter(p=>p.cat==="staff");
+    const rows = st.map(p=>{ const r = D.rep.get(p.n) || { on:0, late:0 }; return { n:p.n, dept:p.dept, on:r.on, late:r.late, missed:p.M }; }).sort((a,b)=>b.missed-a.missed || b.late-a.late);
+    const tot = rows.reduce((s,r)=>({ on:s.on+r.on, late:s.late+r.late, m:s.m+r.missed }),{ on:0, late:0, m:0 }); const all3 = tot.on+tot.late+tot.m;
+    body = h("div",null, dashGrid([
+        T({ l:"Posted on time", v: all3 ? Math.round(tot.on/all3*100)+" %" : "—", s:tot.on+" reports", tone:"grn" }),
+        T({ l:"Posted late", v:String(tot.late), s: D.repHasTime ? "posted on a later day" : "posting time not kept", tone:"amb" }),
+        T({ l:"Missed", v:String(tot.m), s:"logged in, no report", tone: tot.m ? "red" : "grn" }) ]),
+      dashCard("Daily report by person", "staff on the app", h("div",{ style:{ maxHeight:440, overflowY:"auto" } }, h("table",{ style:{ borderCollapse:"collapse", width:"100%" } }, h("thead",null,h("tr",null, th("Name"), th("Department"), th("On time","","right"), th("Late","","right"), th("Missed","","right"))),
+        h("tbody",null, rows.map(r=>h("tr",{ key:r.n }, td(r.n), td(r.dept), td(r.on,{ textAlign:"right" }), td(r.late,{ textAlign:"right" }), td(h("b",{ style:{ color:r.missed>2?"#c0392b":"inherit" } }, r.missed),{ textAlign:"right" }))))))));
+  }
+  const saveCfg = async()=>{ const c = cfgEd; if(attMin(c.start)==null || attMin(c.out)==null || !(Number(c.grace)>=0)){ setMsg("✗ Give the start and finish as HH:MM and the grace in minutes."); return; }
+    try{ const { data } = await sb.from("hr_settings_tbl").select("cfg").eq("id",1).maybeSingle(); const cfg = { ...((data||{}).cfg||{}), att_ins:{ start:c.start, grace:Number(c.grace), out:c.out } };
+      const { error } = await sb.from("hr_settings_tbl").upsert({ id:1, cfg, changed_by:user?.username, changed_at:new Date().toISOString() }); if(error) throw error;
+      try{ await logAudit("UPDATE","hr_settings_tbl","1","Attendance insights: day starts "+c.start+", grace "+c.grace+" min, finishes "+c.out, user?.username||""); }catch(e){}
+      ATT_INS_CFG = null; HRP_CFG.at = 0; setCfgEd(null); setMsg("✓ Saved — start "+c.start+", grace "+c.grace+" min, finish "+c.out+"."); setTick(x=>x+1); }
+    catch(e){ setMsg("✗ "+(e.message||e)); } };
+  return h("div",{ "data-attins":"1", style:{ padding:"10px 14px", background:DASH_BL.bg, minHeight:"60vh" } },
+    h("div",{ style:{ display:"flex", gap:8, alignItems:"center", flexWrap:"wrap", marginBottom:8 } },
+      h("div",{ style:{ fontSize:17, fontWeight:700, color:DASH_BL.dk } },"📈 Attendance insights"),
+      h("span",{ style:{ fontSize:12, color:"#5b6b80" } }, all ? "Everyone" : "Your department: "+ctx.headDepts.join(", ")), h("span",{ style:{ flex:1 } }),
+      h("span",{ style:{ fontSize:12, color:"#5b6b80" } },"Month"), h("input",{ type:"month", value:month, max:dashToday().slice(0,7), onChange:e=>{ setMonth(e.target.value||dashToday().slice(0,7)); setTrend(null); setBal(null); }, style:{ ...inputStyle, width:150, padding:"4px 6px" } }),
+      depts.length>1 ? h("select",{ value:dept, onChange:e=>{ setDept(e.target.value); setTrend(null); }, style:{ ...inputStyle, width:"auto", padding:"4px 6px" } }, h("option",{ value:"" },"All departments"), depts.map(d=>h("option",{ key:d, value:d }, d))) : null,
+      D ? h("span",{ style:{ fontSize:11.5, color:"#5b6b80" } }, "Late = IN after "+attHm(D.lateAt)) : null,
+      (ctx.isSA || ctx.isHr) && D ? h("button",{ onClick:()=>setCfgEd({ ...D.cfg }), style:btnSmall },"⚙ Day start / grace") : null,
+      h("button",{ onClick:()=>{ rcBust("*", true); setTrend(null); setBal(null); setTick(x=>x+1); }, style:btnSmall },"↻ Refresh")),
+    cfgEd ? h("div",{ style:{ display:"flex", gap:8, alignItems:"center", flexWrap:"wrap", padding:"7px 10px", background:"#fff", border:"1px solid "+DASH_BL.bd, borderRadius:8, marginBottom:8, fontSize:12.5 } },
+      "Working day starts", h("input",{ value:cfgEd.start, onChange:e=>setCfgEd(c=>({ ...c, start:e.target.value })), style:{ ...inputStyle, width:70, padding:"3px 6px" } }),
+      "grace (min)", h("input",{ value:cfgEd.grace, onChange:e=>setCfgEd(c=>({ ...c, grace:e.target.value })), style:{ ...inputStyle, width:50, padding:"3px 6px" } }),
+      "finishes", h("input",{ value:cfgEd.out, onChange:e=>setCfgEd(c=>({ ...c, out:e.target.value })), style:{ ...inputStyle, width:70, padding:"3px 6px" } }),
+      h("span",{ style:{ color:"#5b6b80" } },"Same for the factory and the office."), h("button",{ onClick:saveCfg, style:btnPrimary },"Save"), h("button",{ onClick:()=>setCfgEd(null), style:btnSmall },"Cancel")) : null,
+    msg ? h("div",{ style:{ fontSize:12.5, marginBottom:6, color:/^✗/.test(msg)?colors.danger:"#0f6e56" } }, msg) : null,
+    h("div",{ style:{ display:"flex", gap:4, flexWrap:"wrap" } }, ["Today","Punctuality","Absence","Trends","Leave","Daily reports"].map(k=>h("span",{ key:k, "data-atttab":k, onClick:()=>setTab(k), style:{ padding:"6px 12px", border:"1px solid "+DASH_BL.bd, borderBottom:0, borderRadius:"8px 8px 0 0", background:tab===k?"#fff":"#f5f8fd", fontWeight:tab===k?700:400, color:DASH_BL.dk, cursor:"pointer" } }, k))),
+    h("div",{ style:{ background:"#fff", border:"1px solid "+DASH_BL.bd, borderRadius:"0 8px 8px 8px", padding:12 } }, body),
+    h("div",{ style:{ fontSize:11.5, color:"#5b6b80", marginTop:8 } }, "IN time: the first phone punch of the day; without one, the first log-in; workers as HR marks them. People with no IN time kept are left out of punctuality. Present / absent / leave come from the attendance grid."));
 }
 
 // ===================================================================================================================
