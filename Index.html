@@ -77,7 +77,7 @@ td:hover > .hoverPeekPop { display:block; }
 // sessionStorage guard prevents a reload loop if version.txt is ever
 // missing, unreachable, or the network is offline.
 (function(){
-  var APP_BUILD_VERSION = "2026-12-16T14:00:00Z";
+  var APP_BUILD_VERSION = "2026-12-16T15:00:00Z";
   // Published so the app can read it — issue reports record the build they
   // were raised on, which answers a good share of them outright. ONE source:
   // declaring a second copy in the app script would drift on the first build
@@ -65432,7 +65432,7 @@ async function cwEmpOf(username){ try{ const { data } = await sb.from("app_users
 async function cwHodsOf(name){ try{ await loadPostPeople(); const { data:e } = await sb.from("employee_tbl").select("department").eq("employee_name",name).limit(1).maybeSingle();
   const k = deptHeadPost(e && e.department); return k ? postHolders(k).filter(n=>!sameName(n, name)) : []; }catch(e){ return []; } }
 // a card on someone's board (and so in their My Day). One open card per person + reference + title: later calls update its checklist.
-async function cwCard({ title, assignee, ref, linkKind, due, notes, lines, append }){
+async function cwCard({ title, assignee, ref, linkKind, due, notes, lines, append, labels }){
   if(!assignee) return null;
   const mk = (t,i)=>({ id:"cw|"+Date.now()+"|"+i, text:t, due:due||null, done:false, items:[] });
   const { data:ex } = await sb.from("task_tbl").select("id,notes,checklists").eq("assignee",assignee).eq("ref",String(ref)).eq("title",title).neq("status","done").limit(1);
@@ -65443,7 +65443,7 @@ async function cwCard({ title, assignee, ref, linkKind, due, notes, lines, appen
     await sb.from("task_tbl").update({ checklists:chk, notes, ...(due?{ due_date:due }:{}) }).eq("id",t.id);
     return { id:t.id, fresh:false, changed:String(t.notes||"")!==String(notes||"") }; }
   let dept = null; try{ const { data:e } = await sb.from("employee_tbl").select("department").eq("employee_name",assignee).limit(1).maybeSingle(); dept = (e && e.department) || null; }catch(x){}
-  const row = { title, assignee, department:dept, labels:["Calculation"], links:[], ref:String(ref), created_by:"App", status:"open", checklists:[{ id:"cw", name:"To do", items:lines.map(mk) }], due_date:due||null, notes,
+  const row = { title, assignee, department:dept, labels:labels||["Calculation"], links:[], ref:String(ref), created_by:"App", status:"open", checklists:[{ id:"cw", name:"To do", items:lines.map(mk) }], due_date:due||null, notes,
     ...(linkKind ? { link_kind:linkKind, link_ref:String(ref) } : {}) };
   let r = await sb.from("task_tbl").insert(row).select().single();
   if(r.error && /link_kind|link_ref/.test(r.error.message||"")){ delete row.link_kind; delete row.link_ref; r = await sb.from("task_tbl").insert(row).select().single(); }
@@ -68027,11 +68027,182 @@ function FseOverdueCallsPrompt({ user, employee, onGoLog, onContinue, onFixGap }
   );
 }
 
+// ===== 2026-12-16T15:00:00Z PHONE: the app on Android and iPhone — the same app and link; below 600 px wide it switches to a phone layout =====
+// Bottom tabs (My Day · Approvals · Find · Me · More), cards instead of tables, big buttons, the phone camera for bills and photos.
+// Phone-first and phone-view screens open; the rest (BOMs, quotes, OA entry, POs, accounts, payroll run, masters…) say "Open this on a computer"
+// with Open anyway, so nobody is stuck. "💻 Full site" switches the phone layout off on this phone; 📱 Phone layout (breadcrumb line) brings it back.
+const PHONE_KEY = "phone-view";   // localStorage: "off" = full site on this phone; "on" = phone layout on any width
+function phoneIsOn(){ let pref = ""; try{ pref = localStorage.getItem(PHONE_KEY)||""; }catch(e){} if(pref==="off") return false; if(pref==="on") return true;
+  try{ return Math.min(window.innerWidth||9999, (window.screen && window.screen.width)||9999) < 600; }catch(e){ return false; } }
+function phoneSet(v){ try{ if(v==null) localStorage.removeItem(PHONE_KEY); else localStorage.setItem(PHONE_KEY, v); }catch(e){} try{ window.dispatchEvent(new Event("flo-phone")); }catch(e){} }
+function usePhone(){ const [on,setOn] = useState(phoneIsOn());
+  useEffect(()=>{ const f = ()=>setOn(phoneIsOn()); window.addEventListener("resize", f); window.addEventListener("flo-phone", f); return ()=>{ window.removeEventListener("resize", f); window.removeEventListener("flo-phone", f); }; },[]);
+  return on; }
+// phone-first + phone-view screens (everything else shows "Open this on a computer")
+const PHONE_TABS = new Set(["home","m_day","m_appr","m_find","m_me","m_more","my_day","approvals","task_board","followup_entry","followup_log","customer_insights","contract_insights","os_insights","key_orders","prod_review",
+  "mfg_cards","qc_rfi","material_inward","dash_overview","att_insights","activity_today","att_hub","hr_pay","report_issue","change_password","user_manual","faq"]);
+const PHONE_NAV = [["m_day","☀️","My Day"],["m_appr","✅","Approvals"],["m_find","🔎","Find"],["m_me","🧑","Me"],["m_more","☰","More"]];
+const PHONE_MORE = [["Sales",[["followup_entry","📞 Log a follow-up / visit"],["followup_log","🗂 Follow-up log"],["customer_insights","👥 Customer insights"]]],
+  ["Orders",[["m_find","🔎 Find a contract"],["os_insights","💡 Order status insights"],["key_orders","★ Key orders review"],["prod_review","🏭 Production review"]]],
+  ["Shop floor",[["mfg_cards","🛠 Route cards — mark progress"],["qc_rfi","🧪 RFI route cards & QC packages"],["material_inward","📦 Material inward register"]]],
+  ["Dashboards",[["dash_overview","📊 Overview"],["att_insights","📈 Attendance insights"],["activity_today","🕘 Today's activity"]]],
+  ["Me & HR",[["m_me","🧑 Me — leave, tour, claim, payslip"],["att_hub","🗓 Attendance"]]],
+  ["Tasks",[["my_day","☀️ Plan my day (full My Day)"],["task_board","🗂 My task board"],["approvals","✅ All approvals (table)"]]]];
+const PHONE_CSS = `
+[data-phone] [data-sv-screen]{padding:0 4px 84px;overflow-x:hidden}
+[data-phone] [data-sv-screen] table{display:block;overflow-x:auto;max-width:100%;-webkit-overflow-scrolling:touch}
+[data-phone] [data-sv-screen] input,[data-phone] [data-sv-screen] select,[data-phone] [data-sv-screen] textarea{max-width:100%;font-size:16px!important}
+[data-phone] [data-sv-screen] button{min-height:34px}
+[data-phone] [data-testid=appr-tree]{display:none}
+[data-phone] [data-sv-screen] [style*="grid-template-columns: minmax(0px, 250px)"]{grid-template-columns:minmax(0,1fr)!important}
+[data-phone] [data-testid=me-gateway]>div:last-child>div:first-child{flex:1 1 100%!important;display:flex;overflow-x:auto;gap:4px;padding:4px!important}
+[data-phone] [data-testid=me-gateway]>div:last-child>div:first-child>div{display:flex;gap:4px;align-items:center;flex:none}
+[data-phone] [data-testid=me-gateway]>div:last-child>div:first-child>div>div{display:none}
+[data-phone] [data-testid=me-gateway]>div:last-child>div:first-child button{white-space:nowrap;width:auto!important}
+[data-phone] [data-testid=me-gateway]>div:last-child>div:last-child{flex:1 1 100%!important}
+[data-phone] .ph-card{background:#fff;border:1px solid #dbe3ee;border-radius:12px;padding:10px 11px;margin-bottom:8px}
+`;
+const phBtn = (bg, fg, bd)=>({ display:"block", width:"100%", border:bd?"1px solid "+bd:0, borderRadius:10, padding:"10px", fontWeight:700, fontSize:14, marginTop:6, fontFamily:"inherit", background:bg, color:fg, cursor:"pointer" });
+const phChip = (bg, c)=>({ display:"inline-block", fontSize:10.5, fontWeight:700, padding:"1px 8px", borderRadius:9, marginRight:4, background:bg, color:c });
+// the home-screen icon (Android: ⋮ › Add to Home screen; iPhone: Share › Add to Home Screen) — drawn once, no file to deploy
+function phoneIcon(){ if(window.__phIcon) return; window.__phIcon = true;
+  try{ const lev = typeof IS_LEVAFLOW_SITE!=="undefined" && IS_LEVAFLOW_SITE; const cv = document.createElement("canvas"); cv.width = 192; cv.height = 192; const g = cv.getContext("2d");
+    g.fillStyle = lev ? "#0b5a40" : "#1e3a5f"; g.fillRect(0,0,192,192); g.fillStyle = "#ffd84d"; g.font = "bold 104px Arial"; g.textAlign = "center"; g.textBaseline = "middle"; g.fillText(lev ? "L" : "F", 96, 104);
+    const png = cv.toDataURL("image/png"); const add = (rel, href, extra)=>{ const l = document.createElement("link"); l.rel = rel; l.href = href; Object.entries(extra||{}).forEach(([k,v])=>l.setAttribute(k,v)); document.head.appendChild(l); };
+    add("apple-touch-icon", png); add("icon", png, { sizes:"192x192" });
+    const name = lev ? "Levaflow" : "Flometriq"; const start = location.href.split("#")[0].split("?")[0];
+    const man = { name, short_name:name, start_url:start, scope:start.replace(/[^/]*$/,""), display:"standalone", background_color:"#ffffff", theme_color:lev ? "#0b5a40" : "#1e3a5f", icons:[{ src:png, sizes:"192x192", type:"image/png" }] };
+    add("manifest", "data:application/manifest+json,"+encodeURIComponent(JSON.stringify(man)));
+    const m = document.createElement("meta"); m.name = "theme-color"; m.content = man.theme_color; document.head.appendChild(m); }catch(e){} }
+function PhoneTop({ user, tab, onRefresh, onLogout }){
+  const lab = tab==="home" || tab==="m_day" ? "My Day" : (PHONE_NAV.find(x=>x[0]===tab)||[])[2] || PHONE_LBL[tab] || (window.__tabLabel && window.__tabLabel[tab]) || tab;
+  const lev = typeof IS_LEVAFLOW_SITE!=="undefined" && IS_LEVAFLOW_SITE;
+  return h("div",{ "data-testid":"phone-top", style:{ position:"sticky", top:0, zIndex:60, background:lev?"#0b5a40":"#1e3a5f", color:"#fff", display:"flex", alignItems:"center", gap:8, padding:"8px 10px", paddingTop:"calc(8px + env(safe-area-inset-top, 0px))" } },
+    h("div",{ style:{ flex:1, minWidth:0 } }, h("div",{ style:{ fontWeight:700, fontSize:15, whiteSpace:"nowrap", overflow:"hidden", textOverflow:"ellipsis" } }, lab),
+      h("div",{ style:{ fontSize:10.5, opacity:.8 } }, (user.employee_name||user.username)+" · "+new Date().toLocaleDateString("en-GB",{ weekday:"short", day:"2-digit", month:"short" }))),
+    h("div",{ style:{ background:"#fff", borderRadius:16, padding:"0 2px" } }, h(NotificationBell,{ user })),
+    h("button",{ "data-testid":"phone-refresh", onClick:onRefresh, title:"Refresh", style:{ background:"none", border:"1px solid rgba(255,255,255,.4)", color:"#fff", borderRadius:8, padding:"5px 9px", fontSize:15, cursor:"pointer" } },"⟳"),
+    h("button",{ onClick:()=>{ if(confirm("Sign out?")) calLogoutGate(user, onLogout); }, title:"Sign out", style:{ background:"none", border:"1px solid rgba(255,255,255,.4)", color:"#fff", borderRadius:8, padding:"5px 8px", fontSize:12, cursor:"pointer" } },"⏻"));
+}
+function PhoneTabBar({ user, tab, onGo }){
+  const cur = tab==="home" ? "m_day" : tab; const [nAppr,setN] = useState(0); const [tick,setTick] = useState(0);
+  useEffect(()=>{ let live = true; const t = setTimeout(()=>{ apprVisible(user, false).then(v=>{ if(live) setN((v.mine||[]).length); }).catch(()=>{}); }, 1500); return ()=>{ live = false; clearTimeout(t); }; },[tick]);
+  useEffect(()=>onAppRefresh(()=>setTick(x=>x+1)),[]);
+  return h("div",{ "data-testid":"phone-tabs", style:{ position:"fixed", left:0, right:0, bottom:0, zIndex:1200, display:"flex", background:"#fff", borderTop:"1px solid #d4dde8", paddingBottom:"env(safe-area-inset-bottom, 0px)", boxShadow:"0 -2px 8px rgba(0,0,0,.06)" } },
+    PHONE_NAV.map(([k,ic,l])=>h("button",{ key:k, "data-phtab":k, onClick:()=>onGo(k), style:{ flex:1, border:0, background:"none", padding:"6px 0 8px", fontFamily:"inherit", fontSize:10.5, color:cur===k?"#1e3a5f":"#6b7a8f", fontWeight:cur===k?700:400, cursor:"pointer", position:"relative" } },
+      h("div",{ style:{ fontSize:19, lineHeight:1.2 } }, ic), l,
+      k==="m_appr" && nAppr ? h("span",{ style:{ position:"absolute", top:2, left:"calc(50% + 6px)", background:"#c0392b", color:"#fff", borderRadius:9, fontSize:9.5, fontWeight:700, padding:"0 5px" } }, nAppr) : null)));
+}
+const PHONE_LBL = { saved:"Quotes", estimator:"BOM estimator", sale_order:"Order Acceptance", sale_order_entry:"Order Acceptance", order_board:"Order Status board", doc_board:"Document Control" };
+function PhoneDesktopOnly({ tab, onAnyway, onBack }){
+  const lab = PHONE_LBL[tab] || (window.__tabLabel && window.__tabLabel[tab]) || tab;
+  return h("div",{ "data-testid":"phone-desktop-only", style:{ background:"#fff", border:"1px solid #cfdcec", borderRadius:12, margin:"30px 8px", padding:18, textAlign:"center" } },
+    h("div",{ style:{ fontSize:36 } },"💻"), h("b",{ style:{ fontSize:16 } },"Open this on a computer"),
+    h("p",{ style:{ fontSize:13, color:colors.muted } }, "“"+lab+"” has many columns — it needs a bigger screen. Approvals for it still come to ✅ Approvals on the phone."),
+    h("button",{ onClick:onBack, style:phBtn("#1e3a5f","#fff") },"← Back"),
+    h("button",{ onClick:()=>{ const url = location.href.split("#")[0]; location.href = "mailto:?subject="+encodeURIComponent("Open on the computer: "+lab)+"&body="+encodeURIComponent("Open the app on the computer and go to "+lab+":\n"+url); }, style:phBtn("#fff","#1e3a5f","#1e3a5f") },"✉ Email me the link"),
+    h("button",{ "data-testid":"phone-anyway", onClick:onAnyway, style:phBtn("#fff","#6b7a8f","#cfdcec") },"Open anyway (small screen)"));
+}
+// ☀️ My Day on the phone: tiles + the cards due (overdue, today, the next 3 days); a card opens its detail
+async function phMyDayLoad(user){
+  const me = (await taskMyEmployeeName(user).catch(()=>"")) || user.employee_name || user.username; const T = toISODate(new Date()); const up = hrpAddDays(T, 3);
+  const { data, error } = await sb.from("task_tbl").select("id,title,due_date,status,ref,labels,checklists,parent_id").eq("assignee",me).in("status",["open","progress"]).lte("due_date",up).order("due_date").limit(300);
+  const cards = (data||[]).filter(t=>!t.parent_id);
+  let appr = null; try{ const V = await apprVisible(user, false); appr = V.mine.length; }catch(e){}
+  return { me, T, cards, err:error ? error.message : "", appr }; }
+function PhoneMyDay({ user, onGo }){
+  const [D,setD] = useState(null); const [tick,setTick] = useState(0); const [hint,setHint] = useState(()=>{ try{ return !localStorage.getItem("ph-hint-seen") && !appIsInstalled(); }catch(e){ return false; } });
+  useEffect(()=>{ let live = true; setD(null); phMyDayLoad(user).then(d=>{ if(live) setD(d); }).catch(e=>{ if(live) setD({ cards:[], err:String(e.message||e), T:toISODate(new Date()) }); }); return ()=>{ live = false; }; },[tick]);
+  useEffect(()=>onAppRefresh(()=>setTick(x=>x+1)),[]);
+  if(!D) return h("div",{ style:{ padding:20, color:colors.muted } },"Reading your day…");
+  const over = D.cards.filter(c=>c.due_date && String(c.due_date).slice(0,10) < D.T), today = D.cards.filter(c=>String(c.due_date||"").slice(0,10)===D.T), soon = D.cards.filter(c=>String(c.due_date||"").slice(0,10) > D.T);
+  const tile = (n, l, c, to)=> h("div",{ onClick:to, style:{ background:"#fff", border:"1px solid #dbe3ee", borderRadius:12, padding:"10px 8px", textAlign:"center", fontSize:11.5, fontWeight:600, cursor:to?"pointer":"default" } }, h("b",{ style:{ display:"block", fontSize:22, color:c } }, n==null?"—":n), l);
+  const card = (t, kind)=>{ const ch = (t.checklists||[]).flatMap(c=>c.items||[]); const done = ch.filter(i=>i.done).length; const days = t.due_date ? hrpDaysBetween(String(t.due_date).slice(0,10), D.T) : 0;
+    return h("div",{ key:t.id, className:"ph-card", "data-phcard":t.id, onClick:()=>appOpenCard(t.id, { label:"← Back to My Day", tab:"m_day" }), style:{ cursor:"pointer" } },
+      h("span",{ style: kind==="over" ? phChip("#fde2e1","#a61b1b") : kind==="today" ? phChip("#fff1c7","#8a5a00") : phChip("#dbeafe","#1e40af") }, kind==="over" ? "Overdue "+days+" d" : kind==="today" ? "Today" : fmtDMY(String(t.due_date).slice(0,10))),
+      ch.length ? h("span",{ style:phChip("#eef1f5","#5b6b80") }, "☑ "+done+"/"+ch.length) : null,
+      h("div",{ style:{ fontWeight:700, fontSize:13.5, margin:"4px 0 2px" } }, t.title),
+      t.ref ? h("div",{ style:{ fontSize:11.5, color:colors.muted } }, String(t.ref).replace(/^[a-z]+:/i,"")+(typeof ctClientOf==="function" && ctClientOf(String(t.ref)) ? " · "+ctClientOf(String(t.ref)) : "")) : null); };
+  const sec = (title, list, kind)=> list.length ? h("div",{ key:kind }, h("div",{ style:{ fontSize:11, fontWeight:700, textTransform:"uppercase", color:colors.muted, margin:"10px 2px 5px" } }, title+" · "+list.length), list.map(t=>card(t, kind))) : null;
+  return h("div",{ "data-testid":"phone-myday", style:{ padding:"8px 4px" } },
+    hint ? h("div",{ className:"ph-card", style:{ background:"#eef6ff", borderColor:"#bcd6f5", fontSize:12.5 } }, h("b",null,"📲 Put the app on your home screen"),
+      h("div",{ style:{ marginTop:4 } }, "Android (Chrome): ⋮ menu › Add to Home screen. iPhone (Safari): Share ⬆ › Add to Home Screen. It then opens like an app, without the browser bars."),
+      h("button",{ onClick:()=>{ try{ localStorage.setItem("ph-hint-seen","1"); }catch(e){} setHint(false); }, style:{ ...phBtn("#fff","#1e3a5f","#1e3a5f"), padding:6, fontSize:12.5 } },"Got it")) : null,
+    h("div",{ style:{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:7, marginBottom:6 } },
+      tile(D.appr, "Approvals", D.appr ? "#a61b1b" : colors.text, ()=>onGo("m_appr")), tile(today.length, "Due today", today.length ? "#8a5a00" : colors.text),
+      tile(over.length, "Overdue", over.length ? "#a61b1b" : colors.text), tile(soon.length, "Next 3 days", colors.text)),
+    D.err ? hrpNote("Your cards could not be read: "+D.err,"err") : null,
+    !D.cards.length ? h("div",{ className:"ph-card", style:{ color:colors.muted, textAlign:"center" } },"Nothing due today, overdue or in the next 3 days. 👍") : null,
+    sec("Overdue", over, "over"), sec("Today", today, "today"), sec("Next 3 days", soon, "soon"),
+    h("button",{ onClick:()=>onGo("my_day"), style:phBtn("#fff","#1e3a5f","#1e3a5f") },"☀️ Plan my day (full My Day)"));
+}
+// ✅ Approvals on the phone: one card each, everything needed to decide, then Open & approve (the same place the computer opens)
+function PhoneApprovals({ user }){
+  const [V,setV] = useState(null); const [ctx,setCtx] = useState(null); const [pb,setPb] = useState(null); const [po,setPo] = useState(null); const [tick,setTick] = useState(0); const [behalf,setBehalf] = useState(false);
+  useEffect(()=>{ let live = true; apprVisible(user, tick>0).then(v=>{ if(live) setV(v); }).catch(()=>{ if(live) setV({ mine:[], behalf:[] }); }); return ()=>{ live = false; }; },[tick]);
+  useEffect(()=>{ calCtx(user, true).then(setCtx).catch(()=>setCtx(null)); },[]);
+  useEffect(()=>onAppRefresh(()=>{ apprRefresh(); setTick(x=>x+1); }),[]);
+  useEffect(()=>{ const f = ()=>setTick(x=>x+1); window.addEventListener("flo-appr-refresh", f); return ()=>window.removeEventListener("flo-appr-refresh", f); },[]);
+  if(!V) return h("div",{ style:{ padding:20, color:colors.muted } },"Reading approvals…");
+  const list = (behalf ? V.mine.concat(V.behalf) : V.mine).slice().sort((a,b)=>(b.days||0)-(a.days||0));
+  return h("div",{ "data-testid":"phone-appr", style:{ padding:"8px 4px" } },
+    h("div",{ style:{ display:"flex", alignItems:"center", gap:8, margin:"2px 2px 8px" } }, h("b",null, V.mine.length+" waiting for you"), h("span",{ style:{ flex:1 } }),
+      V.behalf.length ? h("label",{ style:{ fontSize:12 } }, h("input",{ type:"checkbox", checked:behalf, onChange:e=>setBehalf(e.target.checked) }), " + "+V.behalf.length+" for others") : null),
+    !list.length ? h("div",{ className:"ph-card", style:{ color:colors.muted, textAlign:"center" } },"Nothing waits for you here.") : null,
+    list.map(i=>{ const T = APPR_TYPES[i.type]||APPR_TYPES.task; const late = (i.days||0)>=APPR_RED_DAYS; const ct = apprCtOf(i); const to = apprToOf(i);
+      return h("div",{ key:i.key, className:"ph-card", "data-phappr":"1" },
+        h("span",{ style:phChip(T.bg, T.c) }, T.t), h("span",{ style: late ? phChip("#fde2e1","#a61b1b") : i.days ? phChip("#fff1c7","#8a5a00") : phChip("#dcf3e6","#0f6e56") }, i.days ? "waiting "+i.days+" d" : "today"),
+        h("div",{ style:{ fontWeight:700, fontSize:13.5, margin:"4px 0 2px" } }, i.ref||""),
+        h("div",{ style:{ fontSize:12.5 } }, i.what||""),
+        ct ? h("div",{ style:{ fontSize:11.5, color:colors.muted } }, [ct, typeof ctClientOf==="function" ? ctClientOf(ct) : ""].filter(Boolean).join(" · ")) : null,
+        i.pb ? h("div",{ style:{ fontSize:11.5, fontWeight:700, color:apprPbPct(i)>PB_MAT_LIMIT?"#a3312a":"#0b5a40" } }, "Order ₹"+Math.round(i.pb.ov||0).toLocaleString("en-IN")+" · est. ₹"+Math.round(i.pb.est||0).toLocaleString("en-IN")) : null,
+        h("div",{ style:{ fontSize:11, color:colors.muted, marginTop:2 } }, (i.by?"From "+i.by+" · ":"")+"approves: "+(to.names.join(", ")||"—")),
+        h("button",{ "data-testid":"phone-appr-open", onClick:()=>apprOpenItem(i, setPo, setPb, user), style:phBtn("#0f6e56","#fff") },"Open & approve ▸")); }),
+    h("div",{ style:{ fontSize:11, fontWeight:700, textTransform:"uppercase", color:colors.muted, margin:"14px 2px 5px" } },"HR requests — leave, permission, tour, claims"),
+    ctx ? h(HrpApprovals,{ user, ctx }) : h("div",{ style:{ color:colors.muted, fontSize:12.5 } },"Reading…"),
+    pb ? h(PbModal,{ cn:pb, user, onClose:()=>{ setPb(null); apprRefresh(); setTick(x=>x+1); } }) : null,
+    po ? h(PurchaseOrderEditor,{ user, poId:po, onClose:()=>{ setPo(null); apprRefresh(); setTick(x=>x+1); }, onChanged:()=>apprRefresh() }) : null);
+}
+// 🔎 Find a contract: number or client → its insights (stage, steps, owner, dates) — read only
+function PhoneFind({ user }){
+  const [q,setQ] = useState(""); const [R,setR] = useState(null); const [busy,setBusy] = useState(false);
+  const go = async(v)=>{ const t = String(v!=null?v:q).trim(); if(t.length<2){ setR(null); return; } setBusy(true);
+    const like = "%"+t.replace(/[%_,()]/g," ").trim()+"%";
+    const { data, error } = await sb.from("sale_order_tbl").select("contract_number,customer_name,status,created_at").or("contract_number.ilike."+like+",customer_name.ilike."+like).order("created_at",{ ascending:false }).limit(25);
+    setBusy(false); setR(error ? { err:error.message } : (data||[])); };
+  useEffect(()=>{ const t = setTimeout(()=>go(), 350); return ()=>clearTimeout(t); },[q]);
+  const open = (cn)=>{ window.__ciCn = String(cn); try{ window.dispatchEvent(new CustomEvent("flo-ci",{ detail:{ cn:String(cn) } })); }catch(e){} appOpenTab("contract_insights"); };
+  return h("div",{ "data-testid":"phone-find", style:{ padding:"8px 4px" } },
+    h("input",{ "data-testid":"phone-find-q", value:q, autoFocus:true, onChange:e=>setQ(e.target.value), placeholder:"Contract number or client…", style:{ ...inputStyle, width:"100%", boxSizing:"border-box", fontSize:16, padding:"10px 12px", borderRadius:10 } }),
+    busy ? h("div",{ style:{ color:colors.muted, fontSize:12.5, margin:6 } },"Searching…") : null,
+    R && R.err ? hrpNote(R.err,"err") : null,
+    Array.isArray(R) && !R.length ? h("div",{ style:{ color:colors.muted, fontSize:12.5, margin:6 } },"No contract matches.") : null,
+    (Array.isArray(R) ? R : []).map(r=>h("div",{ key:r.contract_number, className:"ph-card", "data-phfind":r.contract_number, onClick:()=>open(r.contract_number), style:{ cursor:"pointer", marginTop:8 } },
+      h("div",{ style:{ display:"flex", gap:8, alignItems:"baseline" } }, h("b",{ style:{ fontSize:15 } }, r.contract_number), h("span",{ style:{ flex:1, fontSize:12.5, whiteSpace:"nowrap", overflow:"hidden", textOverflow:"ellipsis" } }, r.customer_name||""), h("span",{ style:{ color:"#1e3a5f" } },"›")),
+      h("div",{ style:{ fontSize:11.5, color:colors.muted } }, (r.status||"")+(r.created_at ? " · "+fmtDMY(String(r.created_at).slice(0,10)) : "")))),
+    !q ? h("div",{ style:{ color:colors.muted, fontSize:12.5, margin:"10px 4px" } },"Type at least 2 letters or digits. Tap a contract for where it stands — stage, steps, purchase owner, dates.") : null);
+}
+function PhoneMe({ user }){ const [ctx,setCtx] = useState(null); const [err,setErr] = useState("");
+  useEffect(()=>{ calCtx(user, true).then(setCtx).catch(e=>setErr(String(e.message||e))); },[]);
+  if(err) return hrpNote("Could not read your details: "+err,"err"); if(!ctx) return h("div",{ style:{ padding:20, color:colors.muted } },"Reading…");
+  return h("div",{ style:{ padding:"6px 2px" } }, h(HrMeGateway,{ user, ctx })); }
+function PhoneMore({ onGo }){
+  return h("div",{ "data-testid":"phone-more", style:{ padding:"8px 4px" } },
+    PHONE_MORE.map(([g, its])=>h("div",{ key:g, style:{ marginBottom:10 } }, h("div",{ style:{ fontSize:11, fontWeight:700, textTransform:"uppercase", color:colors.muted, margin:"6px 2px 4px" } }, g),
+      h("div",{ style:{ background:"#fff", border:"1px solid #dbe3ee", borderRadius:12, overflow:"hidden" } }, its.map(([k,l],j)=>h("button",{ key:k, "data-phmore":k, onClick:()=>onGo(k), style:{ display:"flex", width:"100%", alignItems:"center", border:0, borderTop:j?"1px solid #eef1f5":0, background:"#fff", padding:"12px 12px", fontSize:14, fontFamily:"inherit", textAlign:"left", cursor:"pointer" } }, h("span",{ style:{ flex:1 } }, l), h("span",{ style:{ color:"#9aa5b4" } },"›")))))),
+    h("div",{ style:{ fontSize:11, fontWeight:700, textTransform:"uppercase", color:colors.muted, margin:"6px 2px 4px" } },"App"),
+    h("div",{ style:{ background:"#fff", border:"1px solid #dbe3ee", borderRadius:12, overflow:"hidden" } },
+      h("button",{ onClick:()=>onGo("report_issue"), style:{ display:"block", width:"100%", border:0, background:"#fff", padding:"12px", fontSize:14, textAlign:"left", fontFamily:"inherit" } },"🐞 Report an issue"),
+      h("button",{ "data-testid":"phone-full-site", onClick:()=>{ if(confirm("Switch to the full site on this phone? (Come back with 📱 Phone layout on the grey line under the menu.)")) phoneSet("off"); }, style:{ display:"block", width:"100%", border:0, borderTop:"1px solid #eef1f5", background:"#fff", padding:"12px", fontSize:14, textAlign:"left", fontFamily:"inherit" } },"💻 Full site (computer layout)")),
+    h("div",{ style:{ fontSize:11.5, color:colors.muted, margin:"12px 4px" } }, "BOMs, quotes, OA entry, POs, accounts, the payroll run, masters and Document Control are for the computer."));
+}
 function App() {
   const [user,setUser]=useState(()=>{
     try{ const raw=sessionStorage.getItem("flometriq_user"); return raw?JSON.parse(raw):null; } catch(e){ return null; }
   });
   const [tab,setTab]=useState("home");
+  const phone = usePhone(); const [phAny,setPhAny] = useState({});   // 2026-12-16T15:00:00Z PHONE
+  useEffect(()=>{ if(phone) phoneIcon(); },[phone]);
   useEffect(()=>{ window.__curTab = tab; },[tab]);   // 2026-11-27T11:00:00Z: Ask knows which screen is open
   if(window.__curTab !== tab){ try{ (window.__tabTrail = window.__tabTrail || []).push({ tab, at:Date.now() }); if(window.__tabTrail.length>20) window.__tabTrail.shift(); }catch(e){} }   // 2026-11-27T09:00:00Z: screens visited, for the incident report
   window.__curTab = tab; window.__svUser = user && user.username;   // 2026-11-13T00:00: the stale gate knows a quote PDF from an order-side one
@@ -68525,7 +68696,11 @@ function App() {
   const qtFoldBar = ()=> h("div",{ "data-testid":"hdr-foldbar", onClick:()=>qtSetFold(false), title:"Click to bring back the header and the menu",
     style:{ display:"flex", alignItems:"center", gap:10, height:22, padding:"0 12px", background:colors.dark, color:"#fff", fontSize:11.5, cursor:"pointer" } },
     h("b",{ style:{ color:"#ffd84d" } }, "BOM Estimator"), h("span",{ style:{ color:"#cfd3c8" } }, ((window.__tabLabel && window.__tabLabel[tab]) || tab) ), h("span",{ style:{ flex:1 } }), h("span",null,"▾ Show header & menu"));
-  return h("div",{style:{minHeight:"calc(100vh / var(--uiz,1))"}},
+  const phGo = (k)=>{ if(k==="report_issue"){ setReportOpen(true); return; } if(k==="m_appr" || k==="m_day") apprRefresh(); setTab(k); try{ window.scrollTo(0,0); }catch(e){} };
+  const phLogout = ()=>{setUserPersisted(null);setSessionCompanyIdPersisted(null);setMasterData({models:[],gradesBySpec:new Map(),rateBySpecGrade:new Map(),allSpecs:[],loadingMaster:true});};
+  return h("div",{style:{minHeight:"calc(100vh / var(--uiz,1))"},"data-phone":phone?"1":undefined},
+    phone ? h("style",null,PHONE_CSS) : null,
+    phone ? h(PhoneTabBar,{ user, tab, onGo:phGo }) : null,   // 2026-12-16T15:00:00Z PHONE
     h(SessionBars,{G:sessG}),   // load build
     h(MreqStallGate,{user}),
     h(SigGate,{user}),   // 2026-12-01T10:00:00Z: specimen signature once (workers excused)   // 2026-11-22T18:30:00Z: Purchase master request past 1 working day stops the Technical Head
@@ -68539,7 +68714,7 @@ function App() {
       onFixGap:(projectName)=>{ closeMyDay(); goToEntityLookup("__detailed_project__",projectName); }
     }),
     overdueGateEmployee && overdueGateEmployee.employee_name ? h(PinnedProgressReport,{ empName:overdueGateEmployee.employee_name, onGo:()=>pickTab("task_board") }) : null,   // 240
-    navBack && h("div",{style:{position:"fixed",right:16,bottom:myDayBack&&!showMyDay?64:16,zIndex:1100,display:"flex",alignItems:"center",gap:2,background:"#0f6e56",borderRadius:22,boxShadow:"0 4px 14px rgba(0,0,0,0.18)"}},
+    navBack && h("div",{style:{position:"fixed",right:16,bottom:(myDayBack&&!showMyDay?64:16)+(phone?64:0),zIndex:1300,display:"flex",alignItems:"center",gap:2,background:"#0f6e56",borderRadius:22,boxShadow:"0 4px 14px rgba(0,0,0,0.18)"}},
       h("button",{onClick:()=>{ const g = navBack.go; setNavBack(null); g(); },style:{background:"transparent",border:"none",color:"#fff",fontWeight:700,fontSize:12.5,padding:"9px 6px 9px 16px",cursor:"pointer"}},navBack.label),
       h("button",{onClick:()=>setNavBack(null),title:"Dismiss",style:{background:"transparent",border:"none",color:"#cfeee3",fontSize:15,padding:"6px 12px 6px 6px",cursor:"pointer"}},"\u00d7")),
     myDayBack && !showMyDay && h("div",{style:{position:"fixed",right:16,bottom:16,zIndex:1100,display:"flex",alignItems:"center",gap:2,background:"#854f0b",borderRadius:22,boxShadow:"0 4px 14px rgba(0,0,0,0.18)"}},
@@ -68584,13 +68759,15 @@ function App() {
       h(NotificationBell,{user}),
       h("button",{"data-testid":"focus-menu",onClick:()=>setFocusMenu(m=>!m),title:focusMenu?"Hide the header and menu again":"Show the header and menu while staying in Focus",style:{background:"none",color:"#fff",border:"1px solid #3a3f33",borderRadius:6,padding:"3px 10px",fontSize:12,cursor:"pointer",fontFamily:"inherit"}},focusMenu?"▴ Hide menu":"☰ Menu"),
       h("button",{"data-testid":"focus-exit",onClick:exitFocus,title:"Leave Focus (Esc)",style:{background:"none",color:"#fff",border:"1px solid #3a3f33",borderRadius:6,padding:"3px 10px",fontSize:12,cursor:"pointer",fontFamily:"inherit"}},"✕ Exit focus (Esc)")) : null,
+    phone ? h(PhoneTop,{ user, tab, onRefresh:async()=>{ if(!(await svAskLeave())) return; setUnsavedGuard(false); try{ appRefreshAll(); }catch(e){} setScreenKey(k=>k+1); }, onLogout:phLogout }) :
     (focusMode && !focusMenu) ? null : h("div",{id:"app-sticky-header",style:{position:"sticky",top:0,zIndex:60,transform:(qtHdr.on&&qtHdr.hidden&&!focusMode)?"translateY(-100%)":"none",transition:"transform .18s"}},
       qtHdr.on && qtHdr.fold ? qtFoldBar() : h(React.Fragment,null,
       h(TopBar,{user,compact:true,onFold:qtHdr.on?(()=>qtSetFold(true)):null,onRef:()=>setRefOpen(o=>!o),refOn:refOpen,onBars:appIsInstalled()?null:(()=>{ appInFull() ? appFullOff() : appFullOn(); }),barsHidden,onFull:focusMode?exitFocus:enterFocus,inFull:focusMode,sessionCompanyId,sessionCompany,onOpenVersions:user.role==="super_admin"?(()=>pickTab("version_history")):null,flags:h("div",{style:{display:"flex",gap:6,flexWrap:"wrap",alignItems:"center"}},h(MyDayFlags,{data:myDay,isSales:isFseOrTelecaller,hasEmp:myDayHasEmp,onOpen:openMyDay}),h(OsFlag,{user}),h(GwFlag,{user})),onChangeCompany:user.role==="super_admin"?(()=>setSessionCompanyIdPersisted(null)):null,onLogout:()=>{setUserPersisted(null);setSessionCompanyIdPersisted(null);setMasterData({models:[],gradesBySpec:new Map(),rateBySpecGrade:new Map(),allSpecs:[],loadingMaster:true});}}),
       h(MenuTabs,{user,active:tab,onChange:pickTab,compact:true,
         onRefresh: ["estimator","saved","sale_order","home","tour","user_manual","faq","change_password","my_signature","company_config","version_history"].includes(tab) ? null
           : async()=>{ if(!(await svAskLeave())) return; setUnsavedGuard(false); setScreenKey(k=>k+1); }}),
-      h(NavStrip,{ stack:navStack.current, cur:navCurSnap, onBack:goBack, onHome:goHome, n:navN, extra: h(React.Fragment,null, qtNotices(true),   // 2026-12-16T07:00:00Z: alerts as one chip + ⛶ Focus on every screen
+      h(NavStrip,{ stack:navStack.current, cur:navCurSnap, onBack:goBack, onHome:goHome, n:navN, extra: h(React.Fragment,null, qtNotices(true),
+        (()=>{ let off = false; try{ off = localStorage.getItem(PHONE_KEY)==="off"; }catch(e){} return off ? h("button",{ "data-testid":"phone-back-on", onClick:()=>phoneSet(null), title:"Back to the phone layout on this device", style:{ background:"#1e3a5f", color:"#fff", border:0, borderRadius:6, padding:"3px 10px", fontSize:12, cursor:"pointer", fontFamily:"inherit" } },"📱 Phone layout") : null; })(),   // 2026-12-16T07:00:00Z: alerts as one chip + ⛶ Focus on every screen
         h("button",{"data-testid":"focus-btn",onClick:enterFocus,title:"Focus: full screen for this form — hides the Windows taskbar, the browser bars, the header and the menu. Esc to leave.",style:{background:"#1e1f1c",color:"#fff",border:"1px solid #1e1f1c",borderRadius:6,padding:"3px 10px",fontSize:12,fontWeight:700,cursor:"pointer",fontFamily:"inherit",whiteSpace:"nowrap"}},"⛶ Focus")) }))
     ),
     h(AppVersionBanner,null),
@@ -68608,6 +68785,10 @@ function App() {
     null,   // 2026-12-16T07:00:00Z: the alerts are one chip on the breadcrumb line (every screen)
     h("div",{"data-sv-screen":"estimator",style:{display:tab==="estimator" && accTabMode!=="none"?"block":"none"}},h(Estimator,{user:uTab,masterData,sessionCompanyId,sessionCompany,onRefresh:refresh,onOpenQuote:(ref,slNo,openDatasheet)=>{setQuoteToOpen({reference_number:ref,item_sl_no:slNo,openDatasheet:!!openDatasheet});setTab("saved");},initialModel:openModelTarget,onConsumedInitialModel:()=>setOpenModelTarget(null),pendingNewSlNo,onConsumedPendingNewSlNo:()=>setPendingNewSlNo(null),onGoToTab:setTab})),
     h("div",{key:"scr"+screenKey,"data-sv-screen":tab},   /* 2026-11-13T06:00: the screen area (the save badge watches forms in it) */
+    phone && (tab==="home" || tab==="m_day") ? h(PhoneMyDay,{ user:uTab, onGo:phGo }) :   // 2026-12-16T15:00:00Z PHONE
+    phone && tab==="m_appr" ? h(PhoneApprovals,{ user:uTab }) : phone && tab==="m_find" ? h(PhoneFind,{ user:uTab }) : phone && tab==="m_me" ? h(PhoneMe,{ user:uTab }) : phone && tab==="m_more" ? h(PhoneMore,{ onGo:phGo }) :
+    !phone && /^m_/.test(tab) ? (tab==="m_me" ? h(PhoneMe,{ user:uTab }) : tab==="m_find" ? h(PhoneFind,{ user:uTab }) : tab==="m_appr" ? h(ApprovalsScreen,{ user:uTab }) : h(MyDayScreen,{ user:uTab })) :
+    phone && !PHONE_TABS.has(tab) && !phAny[tab] ? h(PhoneDesktopOnly,{ tab, onAnyway:()=>setPhAny(x=>({ ...x, [tab]:true })), onBack:()=>{ try{ goBackOrHome(); }catch(e){ setTab("m_day"); } } }) :
     accTabMode==="none" && tab!=="estimator" ? h(AccessDenied,{tab}) :
     tab==="saved"?h(SavedEstimates,{user:uTab,sessionCompany,openTarget:quoteToOpen,onConsumedTarget:()=>setQuoteToOpen(null),onGoToTab:setTab,onNewSlNo:(ref,slNo,headerFields)=>{setPendingNewSlNo({reference_number:ref,item_sl_no:slNo,headerFields:headerFields||null});setTab("estimator");},onOpenContract:openContract,cameFromQuotesReport,onBackToQuotesReport:()=>{setCameFromQuotesReport(false); setTab("quotes_report");}}):
     tab==="sale_order_entry"?h(SaleOrderContractPicker,{user:uTab,onOpenContract:openContract,startCreate:soStart,onConsumedStart:()=>setSoStart(null)}):
@@ -77672,6 +77853,7 @@ SWEEPS.push(
   { k:"di",      l:"Direct invoice reminders (was every 30 min)", m:1440, run:(by)=>{ DI_SWEEP_AT = 0; return diSweep(by); } },
   { k:"bill",    l:"Billing cards — advance PI, send invoice / PI (was every 10 min)", m:1440, run:(by,u)=>billSweep(u || { username:by }) },
   { k:"purdocs", l:"Purchase document reminders (was every sign-in)", m:1440, run:()=>purDocsReminderSweep() },
+  { k:"tourclaim", l:"Tour claims not sent within 7 days of return — cards to the employee and the HOD", m:1440, run:(by)=>tourClaimSweep(by) },   // 2026-12-16T15:00:00Z tour
   { k:"pbfix",   l:"Production BOM plan check — fix cards to the Technical Head (was each first sign-in of the day)", m:1440, run:(by)=>pbfixSweep(by) });   // 2026-12-15T01:00:00Z LOAD2
 const SWEEP_WHEN = { oascore:"screen", purplan:"screen", crq:"screen", cal:"screen", rvw:"login" };
 function sweepWhen(s){ return SWEEP_WHEN[s.k] || "night"; }
@@ -121503,7 +121685,8 @@ async function hrpNotifyNext(req, emp){
   const nx = (req.steps||[]).find(s=>!s.at); if(!nx) return;
   await loadPostPeople(); if(nx.step==="sa") await superAdminNames();
   const P = hrpStepPeople(nx.step, emp); const K = HRP_KINDS[req.kind]||{ l:req.kind };
-  await notifyPeople(P.names, K.icon+" "+K.l+" from "+req.employee_name+(req.from_date?" ("+fmtDMY(req.from_date)+(req.to_date&&req.to_date!==req.from_date?" – "+fmtDMY(req.to_date):"")+")":"")+(req.amount?" · "+hrpRs(req.amount):"")+" — waiting for you in HR & Payroll → Approvals.", "approval",
+  const lead = req.kind==="tour" && nx.step==="accounts" ? "💵 Advance to pay — " : req.kind==="claim" && nx.step==="accounts" ? "🧾 Claim to check — " : req.kind==="claim" && nx.step==="sa" ? "🧾 Claim to approve (MD) — " : "";
+  await notifyPeople(P.names, lead+K.icon+" "+K.l+" from "+req.employee_name+(req.from_date?" ("+fmtDMY(req.from_date)+(req.to_date&&req.to_date!==req.from_date?" – "+fmtDMY(req.to_date):"")+")":"")+(req.amount?" · "+hrpRs(req.amount):"")+" — waiting for you in HR & Payroll → Approvals.", "approval",
     { kind:"open", open:{ tab:"hr_pay" }, group:"hrreq:"+req.id, help:{ what:"Approve or reject "+K.l, do:["Open HR & Payroll → Approvals.","Read the request, then Approve or Reject with a note."], btn:"Open approvals" } });
 }
 async function hrpDecide(req, emp, ok, note, ctx, user){
@@ -121525,6 +121708,13 @@ async function hrpDecide(req, emp, ok, note, ctx, user){
     const allow = new Set([...ME_PROF, ...ME_BANK].map(x=>x[0])); const ch = {}; Object.entries(((req.payload||{}).changes)||{}).forEach(([k,v])=>{ if(allow.has(k)) ch[k] = v; });
     if(Object.keys(ch).length){ const { error: pe } = await sb.from("employee_tbl").update(ch).eq("employee_name",req.employee_name); if(pe) return "The employee record could not be updated: "+pe.message;
       try{ CAL_CTX.at = 0; }catch(e){} try{ await logAudit("UPDATE","employee_tbl",req.employee_name,"Details changed on request "+req.id+": "+Object.keys(ch).join(", "), user?.username||""); }catch(e){} } }
+  if(ok && last && req.kind==="claim"){   // 2026-12-16T15:00:00Z tour: an advance not spent is recovered through the next payslip, by itself
+    const P = req.payload||{}; const net = Math.round(hrpN(req.amount) - hrpN(P.advance));
+    if(net < 0){ const { data: ex } = await sb.from("hr_request_tbl").select("id").eq("kind","advance").eq("employee_name",req.employee_name).eq("ref_id",req.id).limit(1);
+      if(!(ex && ex.length)){ const who = ctx.me||user?.username||"App";
+        const { error: ae } = await sb.from("hr_request_tbl").insert({ kind:"advance", employee_name:req.employee_name, department:req.department||null, from_date:toISODate(new Date()), to_date:toISODate(new Date()), amount:-net, reason:"Unspent tour advance — claim "+req.id+" (tour "+fmtDMY(req.from_date)+" – "+fmtDMY(req.to_date)+"). Recovered in the next payslip.",
+          payload:{ per_month:-net, from_claim:req.id, auto:true }, status:"approved", steps:[{ step:"sa", by:who, at:new Date().toISOString(), ok:true, note:"made by the app from the approved tour claim" }], ref_id:req.id, created_by:"App", decided_by:who, decided_at:new Date().toISOString(), decision_note:"Recovery of the unspent tour advance" });
+        if(ae) return "The claim is not approved: the recovery of "+hrpRs(-net)+" could not be set up ("+ae.message+")."; } } }
   if(ok && last && req.kind==="hold_release"){ await sb.from("employee_tbl").update({ salary_hold:false, salary_hold_reason:null }).eq("employee_name",req.employee_name); }
   const { error } = await sb.from("hr_request_tbl").update(patch).eq("id",req.id); if(error) return error.message; hrpLeaveBalReset(req.employee_name);
   try{ await notifDone("hrreq:"+req.id, ctx.me); }catch(e){}
@@ -121850,6 +122040,7 @@ function MeSlipView({ line, emp, cfg }){
 }
 function HrMeGateway({ user, ctx, onNav }){
   const [cfg,setCfg] = useState(null); const [pg,setPg] = useState("home"); const [arg,setArg] = useState(null); const [D,setD] = useState(null); const [tick,setTick] = useState(0);
+  const [tpdf,setTpdf] = useState(null);   // 2026-12-16T15:00:00Z tour
   const [asName,setAsName] = useState(""); const [slip,setSlip] = useState(null); const [pf,setPf] = useState({}); const [pfWhy,setPfWhy] = useState(""); const [pfMsg,setPfMsg] = useState(null); const [pfBusy,setPfBusy] = useState(false);
   const canAs = ctx.isSA || ctx.isHr || (ctx.keys||[]).some(k=>k==="factory_manager"||k==="production_incharge");
   const asList = !canAs ? [] : (ctx.allEmps||[]).filter(e=>e.employee_name && (ctx.isSA || ctx.isHr || attCat(e)==="worker")).map(e=>e.employee_name).sort();
@@ -121938,8 +122129,9 @@ function HrMeGateway({ user, ctx, onNav }){
               h("td",{ style:{ ...hrpTd, whiteSpace:"nowrap" } }, fmtDMY(t.from_date)+(t.to_date&&t.to_date!==t.from_date?" – "+fmtDMY(t.to_date):"")),
               h("td",{ style:hrpTd }, x.adv ? hrpRs(x.adv) : "—"), h("td",{ style:hrpTd }, x.claim!=null ? hrpRs(x.claim) : "—"),
               h("td",{ style:{ ...hrpTd, fontWeight:700, color: x.bal==null ? colors.muted : x.bal>0 ? "#b86e00" : x.bal<0 ? "#c0392b" : colors.text } }, x.bal==null ? "—" : x.bal>0 ? hrpRs(x.bal)+" to you" : x.bal<0 ? hrpRs(-x.bal)+" from you" : "settled"),
-              h("td",{ style:hrpTd }, meTracker(x.cl || t)),
-              h("td",{ style:hrpTd }, t.status==="approved" && !x.cl ? h("button",{ onClick:()=>go("apply",{ kind:"claim", tour:t }), style:btnSmall },"🧾 Claim") : null)); })))));
+              h("td",{ style:hrpTd }, meTracker(x.cl || t), t.status==="approved" && !x.cl && t.to_date && hrpAddDays(String(t.to_date).slice(0,10),7) < today ? h("div",{ style:{ fontSize:11.5, color:colors.danger, fontWeight:700 } },"claim overdue — was due "+fmtDMY(hrpAddDays(String(t.to_date).slice(0,10),7))) : null),
+              h("td",{ style:{ ...hrpTd, whiteSpace:"nowrap" } }, t.status==="approved" && !x.cl ? h("button",{ "data-testid":"me-make-claim", onClick:()=>go("apply",{ kind:"claim", tour:t }), style:btnSmall },"🧾 Make claim") : null,
+                (p.v===2 ? [t, x.cl].filter(Boolean) : []).map(rq=>h("button",{ key:rq.id, onClick:async()=>{ try{ setTpdf({ doc: await tourPdfDoc(rq, me), name:(rq.kind==="claim"?"Tour_claim_":"Tour_request_")+rq.id+".pdf" }); }catch(e){ alert("The PDF could not be made: "+(e.message||e)); } }, style:{ ...btnSmall, marginLeft:4 } }, "👁 "+(rq.kind==="claim"?"Claim":"Request")+" PDF")))); })))));
   } else if(pg==="pay"){
     const L = D.lines||[]; const cur = slip || L[0] || null;
     body = h("div",null,
@@ -121985,7 +122177,7 @@ function HrMeGateway({ user, ctx, onNav }){
       onNav ? h("button",{ onClick:()=>onNav("d_grid"), style:btnSecondary },"🗓 Team attendance grid") : null, onNav ? h("button",{ onClick:()=>onNav("d_wall"), style:btnSecondary },"📝 Team's daily reports") : null));
   }
   const pages = ME_PAGES.concat(isHod ? [["HOD",[["team","👥 My team"]]]] : []);
-  return h("div",{ "data-testid":"me-gateway" }, head,
+  return h("div",{ "data-testid":"me-gateway" }, head, h(HrpPdf,{ doc:tpdf&&tpdf.doc, name:tpdf&&tpdf.name, onClose:()=>setTpdf(null) }),
     h("div",{ style:{ display:"flex", gap:12, alignItems:"flex-start", flexWrap:"wrap" } },
       h("div",{ style:{ flex:"0 0 190px", background:"#fff", border:"1px solid "+colors.border, borderRadius:10, padding:6 } }, pages.map(([g,its])=>h("div",{ key:g },
         h("div",{ style:{ fontSize:10.5, fontWeight:700, textTransform:"uppercase", color:colors.muted, padding:"7px 8px 2px" } }, g),
@@ -122035,6 +122227,230 @@ function HrpMyDesk({ user, ctx, cfg, go }){
     h(HrpPdf,{ doc:pdf&&pdf.doc, name:pdf&&pdf.name, onClose:()=>setPdf(null) }));
 }
 function hrpWorkdays(from, to){ if(!from) return 0; let n = 0, d = from; const t = to||from; while(d<=t){ if(hrpDow(d)!==0) n++; d = hrpAddDays(d,1); } return n; }
+// ===== 2026-12-16T15:00:00Z TOUR: tour request + travel expense claim — one row per day (Date · Place · Boarding · Lodging · Ticket / conveyance · Other expense · Notes) =====
+// Dates only, no times. Place = the city where the night is spent; pick the new city on the day you move and the days after follow; the return day goes home.
+// Boarding is worked out by the app: full rate for each day away, half on the return day (the rate of the city left). Lodging and local conveyance have
+// grade × city-tier limits (HR › Setup): a figure above its limit needs a reason in Notes. Tickets: booked by the company (shown, never claimed) or by the employee.
+const TOUR_FORM_NO = ()=> (typeof IS_LEVAFLOW_SITE!=="undefined" && IS_LEVAFLOW_SITE ? "LFV" : "FMQ")+"-HR-TRV-001 Rev 00";
+const TOUR_TIER = new Map();   // city (lower case) → tier, for this session
+async function tourTiers(cities){ const out = {}; for(const c of cities){ const k = String(c||"").trim().toLowerCase(); if(!k) continue; if(!TOUR_TIER.has(k)) TOUR_TIER.set(k, await hrpTierOf(c)); out[k] = TOUR_TIER.get(k); } return out; }
+let TOUR_CITIES = null;
+async function tourCityList(){ if(TOUR_CITIES) return TOUR_CITIES; try{ const { data } = await sb.from("hr_city_tier_tbl").select("city,tier").limit(2000); TOUR_CITIES = (data||[]).map(r=>r.city).filter(Boolean).sort(); (data||[]).forEach(r=>{ if(r.city) TOUR_TIER.set(String(r.city).trim().toLowerCase(), r.tier||"C"); }); }catch(e){ TOUR_CITIES = []; } return TOUR_CITIES; }
+// the days of a tour: moves = { "YYYY-MM-DD": city moved to that day }
+function tourDays(from, to, home, moves){
+  const out = []; if(!from) return out; const t = to && to>=from ? to : from; const H = String(home||"").trim(); const M = moves||{};
+  if(t===from){ const dest = String(M[from]||"").trim(); out.push({ date:from, from:H, city:dest, move:true, last:true, single:true }); return out; }
+  let cur = H, d = from, n = 0;
+  while(d<=t && n<120){ const prev = cur;
+    if(d===t){ out.push({ date:d, from:prev, city:H, move:true, last:true }); break; }
+    const mv = String(M[d]||"").trim(); if(mv && mv.toLowerCase()!==String(cur).toLowerCase()) cur = mv; else if(n===0 && !mv) cur = "";
+    out.push({ date:d, from:prev, city:cur, move: n===0 || String(cur).toLowerCase()!==String(prev).toLowerCase(), last:false }); d = hrpAddDays(d,1); n++; }
+  return out; }
+function tourMovesOf(days){ const m = {}; (days||[]).forEach(r=>{ if(!r.last && r.move && r.city) m[r.date] = r.city; if(r.single && r.city) m[r.date] = r.city; }); return m; }
+// one row worked out: boarding (auto), limits, over-limit flags, day total
+function tourCalc(r, v, rates, grade, tiers){
+  const tierOf = (c)=> (tiers||{})[String(c||"").trim().toLowerCase()] || "C";
+  const lim = (c, head)=> c ? hrpRate(rates, grade, tierOf(c), head) : null;
+  const bCity = r.last ? (r.single ? r.city : r.from) : r.city; const B = lim(bCity, "boarding");
+  const board = B==null ? null : (r.last ? B/2 : B);
+  const lgLim = r.last ? null : lim(r.city, "lodging"); const cvLim = (!r.move && !r.last) ? lim(r.city, "conveyance") : null;
+  const lg = r.last ? 0 : hrpN(v.lg), tk = hrpN(v.tk), ot = hrpN(v.ot); const co = (r.move || r.last) && v.by==="Company";
+  const overLg = lgLim!=null && lg > lgLim, overCv = cvLim!=null && !co && tk > cvLim;
+  const needNote = (overLg || overCv) && !String(v.nt||"").trim();
+  return { board, half: !!r.last, lgLim, cvLim, lg, tk, ot, co, overLg, overCv, needNote, tier: tierOf(r.city), total: hrpN(board) + lg + (co ? 0 : tk) + ot }; }
+function tourTotals(rows){ const s = { board:0, lg:0, tk:0, ot:0, co:0, total:0 }; rows.forEach(x=>{ s.board += hrpN(x.c.board); s.lg += x.c.lg; if(x.c.co) s.co += x.c.tk; else s.tk += x.c.tk; s.ot += x.c.ot; s.total += x.c.total; }); return s; }
+const tourPlace = (r)=> r.single ? (r.from||"?")+" → "+(r.city||"?")+" → "+(r.from||"?") : (r.move ? (r.from ? r.from+" → " : "")+(r.city||"?") : (r.city||"?"));
+// the PDF: company header, form number, the day table and three signature blocks
+async function tourPdfDoc(req, emp){
+  const { jsPDF } = window.jspdf; const doc = new jsPDF({ unit:"mm", format:"a4" }); const W = doc.internal.pageSize.getWidth(); const P = req.payload||{}; const claim = req.kind==="claim";
+  let co = null; try{ co = await pdfCompanyFor(null); drawPdfLetterhead(doc, W, co, { logoW:34, logoH:17 }); }catch(e){}
+  doc.setFontSize(13); doc.setFont(undefined,"bold"); doc.text(claim ? "TRAVEL EXPENSE CLAIM" : "TOUR REQUEST AND ADVANCE", W/2, 32, { align:"center" }); doc.setFont(undefined,"normal");
+  doc.setFontSize(8.5); doc.text(TOUR_FORM_NO()+"   ·   "+(claim?"Claim":"Request")+" No. "+req.id, W-10, 37, { align:"right" });
+  const e = emp || {}; const R = (v)=> v==null || v==="" ? "—" : Math.round(hrpN(v)).toLocaleString("en-IN");
+  doc.autoTable({ startY:40, theme:"grid", styles:{ fontSize:9, cellPadding:1.6 }, columnStyles:{ 0:{ fontStyle:"bold", fillColor:[244,242,234], cellWidth:30 }, 2:{ fontStyle:"bold", fillColor:[244,242,234], cellWidth:30 } },
+    body:[["Name", req.employee_name, "Dept · Grade", [e.department||req.department, P.grade].filter(Boolean).join(" · ")],["Purpose", P.purpose||req.reason||"", "Contract / enquiry", P.contract||"—"],
+      ["Departure", fmtDMY(req.from_date), "Return", fmtDMY(req.to_date||req.from_date)],["Starts from", P.home||"", "Days", String((P.days||[]).length)]], margin:{ left:10, right:10 } });
+  const body = (P.days||[]).map(r=>[fmtDMY(r.date), tourPlace(r)+(r.single?"":""), r.board==null ? "—" : R(r.board)+(r.half?" (½)":""), r.last ? "—" : R(r.lg), R(r.tk)+(r.co?" (co.)":""), R(r.ot), String(r.nt||"")+((r.overLg||r.overCv)?" [over limit]":"")]);
+  const T = P.totals || {};
+  body.push([{ content:"Total", colSpan:2, styles:{ fontStyle:"bold" } }, R(T.board), R(T.lg), R(T.tk), R(T.ot), { content:"₹ "+R(T.total), styles:{ fontStyle:"bold", halign:"right" } }]);
+  doc.autoTable({ startY:doc.lastAutoTable.finalY+4, head:[["Date","Place","Boarding","Lodging","Ticket / conveyance","Other expense","Notes"]], body, theme:"grid", styles:{ fontSize:8.5, cellPadding:1.4 }, headStyles:{ fillColor:[217,225,242], textColor:[28,31,26] },
+    columnStyles:{ 0:{ cellWidth:20 }, 2:{ halign:"right" }, 3:{ halign:"right" }, 4:{ halign:"right" }, 5:{ halign:"right" } }, margin:{ left:10, right:10 } });
+  let y = doc.lastAutoTable.finalY + 6; doc.setFontSize(9.5);
+  if(claim){ const net = hrpN(P.total) - hrpN(P.advance); doc.text("Claim ₹ "+R(P.total)+"  −  advance ₹ "+R(P.advance)+"  =  "+(net>=0?"payable to the employee":"recoverable from the employee (through the payslip)")+" ₹ "+R(Math.abs(net)), 10, y); }
+  else doc.text("Estimate (paid by the employee) ₹ "+R(T.total)+"   ·   Tickets booked by the company ₹ "+R(T.co)+"   ·   Advance asked ₹ "+R(req.amount), 10, y);
+  y += 4; doc.setFontSize(7.5); doc.text("(co.) = ticket booked by the company — not claimed. Boarding: full rate for each day away, half on the return day.", 10, y+1);
+  const st = req.steps||[]; const sx = (k)=> st.find(s=>s.step===k && s.at && s.ok!==false); const sig = (s)=> s ? s.by+"  "+fmtDMY(String(s.at).slice(0,10)) : "";
+  const cells = claim ? [["Requested by", req.employee_name+"  "+fmtDMY(String(req.created_at||"").slice(0,10))],["Approved by (HOD)", sig(sx("hod"))],["Checked by Accounts · Approved by MD", [sig(sx("accounts")), sig(sx("sa"))].filter(Boolean).join(" · ")]]
+    : [["Requested by", req.employee_name+"  "+fmtDMY(String(req.created_at||"").slice(0,10))],["Approved by (HOD)", sig(sx("hod"))],["Advance paid (Accounts)", sig(sx("accounts"))]];
+  doc.autoTable({ startY:y+5, head:[cells.map(c=>c[0])], body:[cells.map(c=>c[1]||" ")], theme:"grid", styles:{ fontSize:8.5, minCellHeight:16, valign:"bottom" }, headStyles:{ fillColor:[244,242,234], textColor:[28,31,26] }, margin:{ left:10, right:10 } });
+  return doc; }
+// the saved day table (approvals, Me) — read only
+function TourDayTable({ p, kind, onBill }){
+  const P = p||{}; const T = P.totals||{}; const th = { ...hrpTh, position:"static" }; const td = { ...hrpTd, whiteSpace:"nowrap" };
+  return h("div",{ style:{ overflowX:"auto", marginTop:4 }, "data-testid":"tour-days" }, h("table",{ style:{ borderCollapse:"collapse", fontSize:12 } },
+    h("thead",null,h("tr",null,["Date","Place","Boarding","Lodging","Ticket / conveyance","Other","Notes", kind==="claim"?"Bills":null,"Day total"].filter(Boolean).map(t=>h("th",{ key:t, style:th }, t)))),
+    h("tbody",null, (P.days||[]).map((r,i)=>h("tr",{ key:i, style:{ background:(r.move||r.last)?"#f8fbff":"transparent" } },
+      h("td",{ style:td }, fmtDMY(r.date)), h("td",{ style:td }, tourPlace(r)),
+      h("td",{ style:td }, r.board==null ? "—" : hrpRs(r.board)+(r.half?" ½":"")), h("td",{ style:{ ...td, color:r.overLg?colors.danger:undefined, fontWeight:r.overLg?700:400 } }, r.last ? "—" : hrpRs(r.lg)),
+      h("td",{ style:{ ...td, color:r.overCv?colors.danger:undefined, fontWeight:r.overCv?700:400 } }, hrpRs(r.tk)+(r.co?" (company)":"")), h("td",{ style:td }, hrpRs(r.ot)),
+      h("td",{ style:{ ...hrpTd, maxWidth:220 } }, r.nt||""),
+      kind==="claim" ? h("td",{ style:td }, (r.bills||[]).map((b,j)=>h("button",{ key:j, onClick:()=>onBill && onBill(b), style:{ ...btnSmall, padding:"1px 6px", marginRight:3 } },"📎"+(j+1)))) : null,
+      h("td",{ style:{ ...td, fontWeight:700 } }, hrpRs(r.total)))),
+      h("tr",null, h("td",{ colSpan:2, style:{ ...td, fontWeight:800 } }, (P.days||[]).length+" days"), h("td",{ style:{ ...td, fontWeight:800 } }, hrpRs(T.board)), h("td",{ style:{ ...td, fontWeight:800 } }, hrpRs(T.lg)), h("td",{ style:{ ...td, fontWeight:800 } }, hrpRs(T.tk)), h("td",{ style:{ ...td, fontWeight:800 } }, hrpRs(T.ot)), h("td",null), kind==="claim"?h("td",null):null, h("td",{ style:{ ...td, fontWeight:800 } }, hrpRs(T.total))))),
+    T.co ? h("div",{ style:{ fontSize:11.5, color:colors.muted, marginTop:3 } }, "Tickets booked by the company (not claimed): "+hrpRs(T.co)) : null); }
+async function tourOpenBill(b){ if(!b) return; if(b.link) return window.open(b.link, "_blank", "noopener");
+  const { data, error } = await sb.from("hr_doc_tbl").select("file_b64,file_name").eq("id",b.id).maybeSingle(); if(error || !data || !data.file_b64) return alert("The bill could not be read"+(error?": "+error.message:"."));
+  hrpOpenB64(data.file_b64, data.file_name); }
+// the form: request (kind "tour") or claim (kind "claim", from an approved request)
+function HrpTourForm({ kind, me, user, ctx, tour, onDone }){
+  const claim = kind==="claim"; const TP = (tour && tour.payload) || {};
+  const tdays0 = claim && tour ? (TP.days && TP.days.length ? TP.days : tourDays(String(tour.from_date).slice(0,10), String(tour.to_date||tour.from_date).slice(0,10), TP.home||TP.from_place||"", { [String(tour.from_date).slice(0,10)]: TP.city||"" })) : null;
+  const [f,setF] = useState(()=> claim && tour ? { purpose:TP.purpose||tour.reason||"", contract:TP.contract||"", home:TP.home||TP.from_place||"", from_date:String(tour.from_date).slice(0,10), to_date:String(tour.to_date||tour.from_date).slice(0,10), advance:"" }
+    : { purpose:"", contract:"", home:(me && me.site && !/meppur|ramapuram|factory|office/i.test(me.site)) ? me.site : "Chennai", from_date:"", to_date:"", advance:"" });
+  const [moves,setMoves] = useState(()=> claim && tdays0 ? tourMovesOf(tdays0) : {});
+  const [vals,setVals] = useState(()=>{ if(!claim || !tdays0) return {}; const o = {}; tdays0.forEach(r=>{ o[r.date] = { lg: r.last ? "" : (r.lg!=null ? String(r.lg) : ""), tk: r.tk!=null ? String(r.tk) : "", by: r.co ? "Company" : (r.by||"Self"), ot: r.ot ? String(r.ot) : "", nt:"", bills:[] }; }); return o; });
+  const [rates,setRates] = useState({ rows:[] }); const [tiers,setTiers] = useState({}); const [cities,setCities] = useState([]);
+  const [busy,setBusy] = useState(false); const [msg,setMsg] = useState(null); const [pdf,setPdf] = useState(null); const [sent,setSent] = useState(false);
+  useEffect(()=>{ hrpRates().then(setRates); tourCityList().then(setCities); },[]);
+  const grade = hrpGradeOf(me);
+  const days = useMemo(()=> claim && tdays0 ? tdays0.map(r=>({ date:r.date, from:r.from, city:r.city, move:r.move, last:r.last, single:r.single })) : tourDays(f.from_date, f.to_date, f.home, moves), [claim, f.from_date, f.to_date, f.home, JSON.stringify(moves)]);
+  const cityKey = days.map(r=>r.city+"|"+r.from).join(",");
+  useEffect(()=>{ let live = true; tourTiers([...new Set(days.flatMap(r=>[r.city, r.from]).filter(Boolean))]).then(t=>{ if(live) setTiers(t); }); return ()=>{ live = false; }; },[cityKey]);
+  const est = {}; if(claim && tdays0) tdays0.forEach(r=>{ est[r.date] = r; });
+  const V = (d)=> vals[d] || { lg:"", tk:"", by:"Self", ot:"", nt:"", bills:[] };
+  const up = (d, k, v)=>{ setVals(x=>({ ...x, [d]:{ ...V(d), ...(x[d]||{}), [k]:v } })); setMsg(null); setSent(false); };
+  const rows = days.map(r=>({ r, v:V(r.date), c:tourCalc(r, V(r.date), rates.rows, grade, tiers) }));
+  const T = tourTotals(rows); const noRates = !(rates.rows||[]).length;
+  const advPaid = claim ? hrpN(tour && tour.amount) : 0; const net = T.total - advPaid;
+  const setMove = (i, city)=>{ const r = days[i]; const prev = i ? days[i-1].city : f.home; const m = { ...moves };
+    if(!String(city).trim() || String(city).trim().toLowerCase()===String(prev||"").trim().toLowerCase()){ if(i===0) m[r.date] = String(city); else delete m[r.date]; } else m[r.date] = String(city);
+    // a later day already moving to the same city no longer moves
+    days.slice(i+1).forEach(x=>{ if(m[x.date] && String(m[x.date]).trim().toLowerCase()===String(city).trim().toLowerCase()) delete m[x.date]; });
+    setMoves(m); setMsg(null); setSent(false); };
+  const addBill = (d)=> hrpPick("image/*,application/pdf", null, async(file)=>{ const b64 = await hrpFileB64(file, 1400);
+    if(String(b64).length > 2.6e6) return alert("That file is too big (over 2 MB). Take a photo instead, or put it on the Drive and paste the link in Notes.");
+    const { data, error } = await sb.from("hr_doc_tbl").insert({ employee_name:me.employee_name, category:"Tour bill", title:"Tour "+(tour?tour.id:"")+" · "+fmtDMY(d), file_b64:b64, file_name:file.name||"bill.jpg", restricted:false, uploaded_by:ctx.me||user?.username }).select("id").single();
+    if(error) return alert("The bill could not be saved: "+error.message);
+    up(d, "bills", [...(V(d).bills||[]), { id:data.id, name:file.name||"bill" }]); });
+  const payloadOf = ()=>{ const out = rows.map(({ r, v, c })=>({ date:r.date, from:r.from, city:r.city, move:r.move, last:r.last, single:!!r.single, board:c.board, half:c.half, lg:c.lg, tk:c.tk, by:(r.move||r.last) ? (v.by||"Self") : "Self", co:c.co, ot:c.ot, nt:String(v.nt||"").trim(),
+      lgLim:c.lgLim, cvLim:c.cvLim, overLg:c.overLg, overCv:c.overCv, total:c.total, tier:c.tier, bills:v.bills||[], est: claim && est[r.date] ? { lg:est[r.date].lg, tk:est[r.date].tk, ot:est[r.date].ot } : undefined }));
+    const cityList = [...new Set(out.filter(x=>!x.last || x.single).map(x=>x.city).filter(Boolean))];
+    return { v:2, home:f.home, purpose:f.purpose, contract:f.contract, grade, days:out, totals:{ board:T.board, lg:T.lg, tk:T.tk, ot:T.ot, co:T.co, total:T.total }, city:cityList.join(" · "), tier:(out[0]&&out[0].tier)||"C", from_place:f.home, estimate:T.total, no_rates:noRates }; };
+  const submit = async()=>{
+    const e = [];
+    if(!claim){ if(!String(f.purpose).trim()) e.push("the purpose"); if(!String(f.home).trim()) e.push("where the tour starts from"); if(!f.from_date) e.push("the departure date"); if(!f.to_date) e.push("the return date");
+      if(String(f.advance).trim()==="") e.push("the advance asked (0 if none)"); }
+    if(e.length) return setMsg(["Fill "+e.join(", ")+".","err"]);
+    if(!claim && f.to_date < f.from_date) return setMsg(["The return date is before the departure date.","err"]);
+    if(days.length > 60) return setMsg(["A tour longer than 60 days can't be made here — split it, or ask HR.","err"]);
+    const noCity = rows.filter(x=>!x.r.last && !String(x.r.city||"").trim()); if(noCity.length || (rows[0] && rows[0].r.single && !String(rows[0].r.city||"").trim())) return setMsg(["Pick the place for "+(noCity.length ? noCity.map(x=>fmtDMY(x.r.date)).join(", ") : fmtDMY(rows[0].r.date))+" — the city where you spend that night.","err"]);
+    const nn = rows.filter(x=>x.c.needNote); if(nn.length) return setMsg([nn.length+" day(s) are above the limit — "+nn.map(x=>fmtDMY(x.r.date)).join(", ")+". Write the reason for the extra in Notes on those rows.","err"]);
+    const payload = payloadOf(); setBusy(true);
+    const r = claim ? await hrpSubmit("claim", me, { from_date:f.from_date, to_date:f.to_date, days:days.length, reason:"Claim for the tour "+fmtDMY(f.from_date)+" – "+fmtDMY(f.to_date)+(payload.city?" ("+payload.city+")":""), amount:Math.round(T.total), ref_id:tour.id,
+        payload:{ ...payload, tour_id:tour.id, advance:advPaid, total:Math.round(T.total), net:Math.round(net) } }, ctx, user)
+      : await hrpSubmit("tour", me, { from_date:f.from_date, to_date:f.to_date, days:days.length, reason:f.purpose, amount:hrpN(f.advance), payload }, ctx, user);
+    setBusy(false); if(r.error) return setMsg([r.error,"err"]);
+    if(claim){ try{ await cwCardsClose("tourclaim:"+tour.id, "🧾 Tour claim overdue — "+me.employee_name, ctx.me||"App", "claim sent"); }catch(x){} }
+    setSent(true); setMsg(["✓ Sent — "+(claim ? "HOD → Accounts → MD" : "HOD → Accounts (pays the advance)")+" will approve. You see it under My requests and Tour & expenses.","ok"]); };
+  const preview = async()=>{ try{ const req = { id: claim ? "(draft)" : "(draft)", kind, employee_name:me.employee_name, department:me.department, from_date:f.from_date, to_date:f.to_date, amount: claim ? Math.round(T.total) : hrpN(f.advance), reason:f.purpose, created_at:new Date().toISOString(), steps:[], payload:{ ...payloadOf(), advance:advPaid, total:Math.round(T.total) } };
+      setPdf({ doc: await tourPdfDoc(req, me), name:(claim?"Tour_claim_":"Tour_request_")+me.employee_name.replace(/[^A-Za-z0-9]+/g,"_")+"_"+(f.from_date||"")+".pdf" }); }catch(e){ alert("The PDF could not be made: "+(e.message||e)); } };
+  const th = { ...hrpTh, position:"static", background:"#1e3a5f", color:"#fff", fontSize:10.5, textTransform:"uppercase" }; const td = { ...hrpTd, padding:"3px 4px" };
+  const num = (d, k, extra)=> h("input",{ "data-tour":k+"-"+d, type:"number", min:0, value:V(d)[k], onChange:e=>up(d, k, e.target.value), style:{ ...hrpIn, width:88, textAlign:"right", padding:"4px 6px", ...(extra||{}) } });
+  const lab = (t, req)=> h("span",null, t, req ? h("span",{ style:{ color:colors.danger } }," *") : null);
+  const dl = "tour-cities-"+kind;
+  const ph = usePhone();   // the phone shows one card per day instead of the wide table
+  const phRow = ({ r, v, c }, i)=>{ const E = est[r.date]; const tag = r.last ? ["Return","#fde8d8","#9a3412"] : r.move ? ["Travel","#dbeafe","#1e40af"] : ["Stay","#e7f5ec","#0f6e56"];
+    const fl = (l, el, sub)=> h("div",{ style:{ minWidth:0 } }, h("div",{ style:{ fontSize:10.5, color:colors.muted } }, l), el, sub||null);
+    return h("div",{ key:r.date, "data-tourrow":r.date, style:{ border:"1px solid "+(c.needNote?colors.danger:"#dbe3ee"), borderRadius:12, padding:10, marginBottom:8, background:(r.move||r.last)?"#f8fbff":"#fff" } },
+      h("div",{ style:{ display:"flex", gap:6, alignItems:"center", marginBottom:6 } }, h("b",null, fmtDMY(r.date)), h("span",{ style:{ background:tag[1], color:tag[2], borderRadius:9, padding:"0 7px", fontSize:10.5, fontWeight:700 } }, tag[0]), h("span",{ style:{ flex:1 } }), h("b",null, hrpRs(c.total))),
+      (r.last && !r.single) || claim ? h("div",{ style:{ fontWeight:700, marginBottom:6 } }, tourPlace(r)) :
+        h("input",{ "data-tour":"city-"+r.date, list:dl, value: r.single ? (moves[r.date]||"") : (moves[r.date]!=null ? moves[r.date] : r.city), placeholder: r.single ? "city visited *" : "city for the night *", onChange:e=>setMove(i, e.target.value), style:{ ...hrpIn, width:"100%", boxSizing:"border-box", marginBottom:6 } }),
+      h("div",{ style:{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:"6px 10px" } },
+        fl("Boarding (auto)", h("div",{ style:{ fontWeight:700, padding:"5px 0" } }, c.board==null ? "— rate not entered" : hrpRs(c.board)+(c.half?" · half day":""))),
+        fl("Lodging", r.last ? h("div",{ style:{ padding:"5px 0", color:colors.muted } },"— (no night away)") : num(r.date, "lg", { width:"100%", ...(c.overLg ? { borderColor:colors.danger, background:"#fff5f5" } : {}) }),
+          c.overLg ? h("div",{ style:{ fontSize:10.5, color:colors.danger, fontWeight:700 } }, "over limit "+hrpRs(c.lgLim)) : E && !r.last ? h("div",{ style:{ fontSize:10, color:"#7a8aa0" } }, "est "+hrpRs(E.lg)) : null),
+        fl(r.move||r.last ? "Ticket" : "Local conveyance", c.co && claim ? h("div",{ style:{ padding:"5px 0", color:"#1e40af", fontSize:12 } }, hrpRs(V(r.date).tk)+" · booked by company") : num(r.date, "tk", { width:"100%", ...(c.overCv ? { borderColor:colors.danger, background:"#fff5f5" } : {}) }),
+          (r.move||r.last) && !claim ? h("select",{ "data-tour":"by-"+r.date, value:v.by||"Self", onChange:e=>up(r.date, "by", e.target.value), style:{ ...hrpIn, width:"100%", marginTop:3, fontSize:12 } }, h("option",{ value:"Self" },"Paid by me"), h("option",{ value:"Company" },"Company books")) : c.overCv ? h("div",{ style:{ fontSize:10.5, color:colors.danger, fontWeight:700 } }, "over limit "+hrpRs(c.cvLim)) : null),
+        fl("Other expense", num(r.date, "ot", { width:"100%" }))),
+      h("div",{ style:{ marginTop:6 } }, h("input",{ "data-tour":"nt-"+r.date, value:v.nt||"", onChange:e=>up(r.date, "nt", e.target.value), placeholder: c.overLg||c.overCv ? "Reason for the extra *" : "Notes (optional)", style:{ ...hrpIn, width:"100%", boxSizing:"border-box", ...(c.needNote ? { borderColor:colors.danger, background:"#fff5f5" } : {}) } })),
+      claim ? h("div",{ style:{ marginTop:6, display:"flex", gap:6, alignItems:"center", flexWrap:"wrap" } }, h("button",{ "data-tour":"bill-"+r.date, onClick:()=>addBill(r.date), style:{ ...btnSecondary, padding:"8px 12px" } },"📷 Photo of bill"),
+        (v.bills||[]).map((b,j)=>h("button",{ key:j, onClick:()=>tourOpenBill(b), style:{ ...btnSmall } },"📎"+(j+1)))) : null); };
+  return h("div",{ "data-testid":"tour-form" },
+    h("div",{ style:{ display:"flex", justifyContent:"space-between", alignItems:"flex-start", borderBottom:"2px solid #1e3a5f", paddingBottom:6, marginBottom:10 } },
+      h("div",null, h("div",{ style:{ fontSize:15, fontWeight:800, color:"#1e3a5f" } }, claim ? "Travel expense claim" : "Tour request and advance"),
+        h("div",{ style:{ fontSize:11.5, color:colors.muted } }, claim ? "Same days and places as the approved request. Type what was actually spent; the grey figure is the estimate. Attach the bills (photo or PDF)." : "Dates only. One row per day from departure to return. Pick the new city on the day you move — the days after follow; the return day goes home.")),
+      h("div",{ style:{ textAlign:"right", fontSize:11.5, color:colors.muted } }, TOUR_FORM_NO(), claim && tour ? h("div",null,"Against request "+tour.id+" · advance paid "+hrpRs(advPaid)) : null)),
+    h("datalist",{ id:dl }, (cities||[]).map(c=>h("option",{ key:c, value:c }))),
+    h("div",{ style:{ display:"flex", gap:10, flexWrap:"wrap", marginBottom:8 } },
+      hrpFld("Name", h("input",{ value:me.employee_name, disabled:true, style:hrpIn })), hrpFld("Department · Grade", h("input",{ value:[me.department, grade].filter(Boolean).join(" · "), disabled:true, style:hrpIn })),
+      hrpFld(lab("Purpose", !claim), h("input",{ "data-testid":"tour-purpose", value:f.purpose, disabled:claim, onChange:e=>{ setF(x=>({ ...x, purpose:e.target.value })); setSent(false); }, style:{ ...hrpIn, width:300 } })),
+      hrpFld("Contract / enquiry / customer", h("input",{ value:f.contract, disabled:claim, onChange:e=>{ setF(x=>({ ...x, contract:e.target.value })); setSent(false); }, style:hrpIn })),
+      hrpFld(lab("Starts from", !claim), h("input",{ "data-testid":"tour-home", list:dl, value:f.home, disabled:claim, onChange:e=>{ setF(x=>({ ...x, home:e.target.value })); setSent(false); }, style:hrpIn })),
+      hrpFld(lab("Departure date", !claim), h("input",{ "data-testid":"tour-from", type:"date", value:f.from_date, disabled:claim, onChange:e=>{ setF(x=>({ ...x, from_date:e.target.value, to_date: x.to_date && x.to_date>=e.target.value ? x.to_date : e.target.value })); setSent(false); }, style:hrpIn })),
+      hrpFld(lab("Return date", !claim), h("input",{ "data-testid":"tour-to", type:"date", value:f.to_date, min:f.from_date, disabled:claim, onChange:e=>{ setF(x=>({ ...x, to_date:e.target.value })); setSent(false); }, style:hrpIn }))),
+    noRates ? hrpNote("The grade × city rates are not entered yet (HR › Setup › Tour allowances), so boarding shows — and nothing is checked against a limit. Once HR enters them, the app fills boarding and flags anything above the limit.","") :
+      h("div",{ style:{ fontSize:11.5, color:colors.muted, marginBottom:4 } }, "Boarding is worked out by the app: full rate for each day away, half on the return day, at the rate of the city where you sleep that night (return day: the city you leave). A figure above its limit needs a reason in Notes."),
+    !days.length ? hrpNote("Give the departure and return dates — the days fill in.","") :
+    ph ? h("div",{ "data-testid":"tour-cards" }, rows.map(phRow), h("div",{ style:{ fontSize:12.5, fontWeight:700, textAlign:"right" } }, days.length+" days · boarding "+hrpRs(T.board)+" · lodging "+hrpRs(T.lg)+" · tickets / conveyance "+hrpRs(T.tk)+" · other "+hrpRs(T.ot))) :
+    h("div",{ style:{ overflowX:"auto" } }, h("table",{ style:{ borderCollapse:"collapse", width:"100%" } },
+      h("thead",null,h("tr",null, ["Date","Place *","Boarding (auto)","Lodging","Ticket / conveyance","Other expense","Notes", claim?"Bills":null,"Day total"].filter(Boolean).map(t=>h("th",{ key:t, style:th }, t)))),
+      h("tbody",null, rows.map(({ r, v, c }, i)=>{ const E = est[r.date];
+        const tag = r.last ? ["Return","#fde8d8","#9a3412"] : r.move ? ["Travel","#dbeafe","#1e40af"] : ["Stay","#e7f5ec","#0f6e56"];
+        return h("tr",{ key:r.date, "data-tourrow":r.date, style:{ background:(r.move||r.last)?"#f8fbff":"transparent" } },
+          h("td",{ style:{ ...td, whiteSpace:"nowrap" } }, fmtDMY(r.date)),
+          h("td",{ style:{ ...td, minWidth:150 } },
+            (r.last && !r.single) || claim ? h("b",null, tourPlace(r)) :
+              h("input",{ "data-tour":"city-"+r.date, list:dl, value: r.single ? (moves[r.date]||"") : (moves[r.date]!=null ? moves[r.date] : r.city), placeholder: r.single ? "city visited" : "city for the night", onChange:e=>setMove(i, e.target.value), style:{ ...hrpIn, width:140, padding:"4px 6px" } }),
+            h("div",{ style:{ fontSize:10.5, color:colors.muted } }, h("span",{ style:{ background:tag[1], color:tag[2], borderRadius:9, padding:"0 6px", fontWeight:700, marginRight:4 } }, tag[0]), !claim && !r.last && r.move && r.from ? r.from+" → "+(r.city||"…") : !claim && !r.last && !r.move ? "stays" : "")),
+          h("td",{ style:{ ...td, textAlign:"right", fontWeight:700, whiteSpace:"nowrap" } }, c.board==null ? "—" : hrpRs(c.board), h("div",{ style:{ fontSize:10, fontWeight:400, color:colors.muted } }, c.board==null ? "rate not entered" : (c.half ? "half day" : "full day")+" · tier "+c.tier)),
+          h("td",{ style:{ ...td, textAlign:"right" } }, r.last ? h("input",{ value:"—", disabled:true, title:"No night away on the return day", style:{ ...hrpIn, width:88, textAlign:"right", padding:"4px 6px" } }) : num(r.date, "lg", c.overLg ? { borderColor:colors.danger, background:"#fff5f5" } : null),
+            c.overLg ? h("div",{ style:{ fontSize:10.5, color:colors.danger, fontWeight:700 } }, "over limit "+hrpRs(c.lgLim)+" by "+hrpRs(c.lg-c.lgLim)) : c.lgLim!=null ? h("div",{ style:{ fontSize:10, color:colors.muted } }, "limit "+hrpRs(c.lgLim)) : null,
+            E && !r.last ? h("div",{ style:{ fontSize:10, color:"#7a8aa0" } }, "est "+hrpRs(E.lg)) : null),
+          h("td",{ style:{ ...td, textAlign:"right" } }, c.co && claim ? h("input",{ value:V(r.date).tk, disabled:true, style:{ ...hrpIn, width:88, textAlign:"right", padding:"4px 6px" } }) : num(r.date, "tk", c.overCv ? { borderColor:colors.danger, background:"#fff5f5" } : null),
+            (r.move || r.last) ? (claim ? h("div",{ style:{ fontSize:10.5, color:"#1e40af" } }, c.co ? "booked by company — not claimed" : "paid by you") :
+              h("select",{ "data-tour":"by-"+r.date, value:v.by||"Self", onChange:e=>up(r.date, "by", e.target.value), style:{ ...hrpIn, width:110, padding:"2px 4px", fontSize:11, marginTop:2 } }, h("option",{ value:"Self" },"Paid by me"), h("option",{ value:"Company" },"Company books"))) :
+              h("div",{ style:{ fontSize:10, color:colors.muted } }, "local conveyance"+(c.cvLim!=null?" · limit "+hrpRs(c.cvLim):"")),
+            c.overCv ? h("div",{ style:{ fontSize:10.5, color:colors.danger, fontWeight:700 } }, "over limit "+hrpRs(c.cvLim)) : null,
+            E ? h("div",{ style:{ fontSize:10, color:"#7a8aa0" } }, "est "+hrpRs(E.tk)) : null),
+          h("td",{ style:{ ...td, textAlign:"right" } }, num(r.date, "ot"), E ? h("div",{ style:{ fontSize:10, color:"#7a8aa0" } }, "est "+hrpRs(E.ot)) : null),
+          h("td",{ style:td }, h("input",{ "data-tour":"nt-"+r.date, value:v.nt||"", onChange:e=>up(r.date, "nt", e.target.value), placeholder: c.overLg||c.overCv ? "reason for the extra *" : "optional", style:{ ...hrpIn, width:170, padding:"4px 6px", ...(c.needNote ? { borderColor:colors.danger, background:"#fff5f5" } : {}) } }),
+            c.needNote ? h("div",{ style:{ fontSize:10.5, color:colors.danger, fontWeight:700 } }, "reason needed *") : null),
+          claim ? h("td",{ style:{ ...td, whiteSpace:"nowrap" } }, (v.bills||[]).map((b,j)=>h("button",{ key:j, title:b.name, onClick:()=>tourOpenBill(b), style:{ ...btnSmall, padding:"1px 6px", marginRight:3 } },"📎"+(j+1))),
+            h("button",{ "data-tour":"bill-"+r.date, onClick:()=>addBill(r.date), style:{ ...btnSmall, padding:"1px 6px" } },"📷 +")) : null,
+          h("td",{ style:{ ...td, textAlign:"right", fontWeight:700, whiteSpace:"nowrap" } }, hrpRs(c.total))); }),
+        h("tr",null, h("td",{ colSpan:2, style:{ ...td, fontWeight:800, background:"#f5f8fd" } }, days.length+" days"),
+          ...[T.board, T.lg, T.tk, T.ot].map((x,j)=>h("td",{ key:j, style:{ ...td, fontWeight:800, textAlign:"right", background:"#f5f8fd" } }, hrpRs(x))), h("td",{ style:{ background:"#f5f8fd" } }), claim ? h("td",{ style:{ background:"#f5f8fd" } }) : null,
+          h("td",{ style:{ ...td, fontWeight:800, textAlign:"right", background:"#f5f8fd" } }, hrpRs(T.total)))))),
+    h("div",{ style:{ display:"flex", gap:10, justifyContent:"flex-end", flexWrap:"wrap", marginTop:10 } },
+      ...(claim ? [["Claim total", hrpRs(T.total)],["Less advance", hrpRs(advPaid)],[net>=0?"Payable to you":"Recoverable from you (next payslip)", hrpRs(Math.abs(net)), net>=0?"#0f6e56":"#c0392b"],["Tickets booked by company", hrpRs(T.co)]]
+        : [["Estimate (you pay)", hrpRs(T.total)],["Tickets booked by company", hrpRs(T.co)]]).map(([l,v,c])=>h("div",{ key:l, style:{ background:"#f5f8fd", border:"1px solid "+colors.border, borderRadius:8, padding:"6px 12px", textAlign:"right", minWidth:140 } },
+        h("div",{ style:{ fontSize:11, color:colors.muted } }, l), h("div",{ style:{ fontSize:17, fontWeight:800, color:c||colors.text } }, v))),
+      !claim ? h("div",{ style:{ background:"#f5f8fd", border:"1px solid "+colors.border, borderRadius:8, padding:"6px 12px", textAlign:"right", minWidth:140 } }, h("div",{ style:{ fontSize:11, color:colors.muted } }, "Advance asked ", h("span",{ style:{ color:colors.danger } },"*")),
+        h("input",{ "data-testid":"tour-advance", type:"number", min:0, value:f.advance, placeholder:String(Math.round(T.total/1000)*1000||0), onChange:e=>{ setF(x=>({ ...x, advance:e.target.value })); setSent(false); setMsg(null); }, style:{ ...hrpIn, width:120, textAlign:"right", fontWeight:800, fontSize:15 } })) : null),
+    h("div",{ style:{ display:"grid", gridTemplateColumns:"repeat(3,1fr)", gap:12, marginTop:14, borderTop:"1px solid "+colors.border, paddingTop:8, fontSize:12 } },
+      h("div",null, h("b",null,"Requested by"), h("div",null, me.employee_name)), h("div",null, h("b",null,"Approved by (HOD)"), h("div",{ style:{ color:"#b86e00" } },"after you send")),
+      h("div",null, h("b",null, claim ? "Checked by Accounts · Approved by MD" : "Advance paid (Accounts)"), h("div",{ style:{ color:"#b86e00" } },"after the HOD"))),
+    h("div",{ style:{ display:"flex", gap:8, marginTop:10, alignItems:"center", flexWrap:"wrap" } },
+      h("button",{ "data-testid":"tour-send", disabled:busy||sent, onClick:submit, style:{ ...btnPrimary, opacity:busy||sent?0.55:1 } }, busy ? "Sending…" : sent ? "✓ Sent" : claim ? "Send the claim" : "Send for approval"),
+      h("button",{ "data-testid":"tour-pdf", onClick:preview, disabled:!days.length, style:btnSecondary },"👁 PDF preview"),
+      h("span",{ style:{ fontSize:12, color:colors.muted } }, "Approval: "+(claim ? "your HOD → Accounts (checks) → MD" : "your HOD → Accounts (pays the advance)"))),
+    msg ? hrpNote(msg[0], msg[1]) : null,
+    sent && onDone ? h("button",{ "data-testid":"tour-done", onClick:()=>onDone(), style:btnSecondary },"✓ Done — back to my requests") : null,
+    h(HrpPdf,{ doc:pdf&&pdf.doc, name:pdf&&pdf.name, onClose:()=>setPdf(null) }));
+}
+// night job: a claim not sent within 7 days of the return date → a card on the employee's board (My Day) and the HOD's
+async function tourClaimSweep(by){
+  const today = toISODate(new Date()); const cut = hrpAddDays(today, -7);
+  const { data: tours, error } = await sb.from("hr_request_tbl").select("id,employee_name,department,from_date,to_date,payload,amount").eq("kind","tour").eq("status","approved").lt("to_date",cut).gte("to_date","2026-12-01").limit(500);
+  if(error) throw error; const T = tours||[]; if(!T.length) return;
+  const { data: cls } = await sb.from("hr_request_tbl").select("ref_id,status").eq("kind","claim").in("ref_id", T.map(t=>t.id));
+  const has = new Set((cls||[]).filter(c=>c.status!=="rejected" && c.status!=="cancelled").map(c=>String(c.ref_id)));
+  for(const t of T){ const title = "🧾 Tour claim overdue — "+t.employee_name; const ref = "tourclaim:"+t.id;
+    if(has.has(String(t.id))){ await cwCardsClose(ref, title, by||"App", "claim sent"); continue; }
+    const due = hrpAddDays(String(t.to_date).slice(0,10), 7); const P = t.payload||{};
+    const notes = "Tour "+fmtDMY(t.from_date)+" – "+fmtDMY(t.to_date)+(P.city?" ("+P.city+")":"")+", advance "+hrpRs(t.amount)+". The claim was due within 7 days of the return ("+fmtDMY(due)+"). It closes by itself when the claim is sent.";
+    try{ await cwCard({ title, assignee:t.employee_name, ref, due, notes, lines:["Make the claim: Attendance › 🧑 Me › Tour & expenses › 🧾 Claim"], labels:["HR"] }); }catch(e){}
+    for(const hd of await cwHodsOf(t.employee_name)){ try{ await cwCard({ title, assignee:hd, ref, due, notes, lines:["Ask "+t.employee_name+" to send the tour claim"], labels:["HR"] }); }catch(e){} } } }
 function HrpApply({ user, ctx, cfg, start, forEmp, onDone }){
   const me = forEmp || ctx.meE; const [kind,setKind] = useState((start&&start.kind)||"leave");
   const [f,setF] = useState({ from_date:"", to_date:"", leave_type:"Earned leave", reason:"", amount:"", per_month:"", city:"", from_place:"", purpose:"", contract:"", mode:"Train", hotel:"Yes", nights:"", ...(start&&start.f||{}) });
@@ -122108,6 +122524,7 @@ function HrpApply({ user, ctx, cfg, start, forEmp, onDone }){
     h("div",{style:{fontSize:16,fontWeight:800,marginBottom:6}},"✍ Apply / request"+(forEmp?" — for "+me.employee_name:"")),
     kind==="leave" && cfg.leave.clsl ? h("div",{style:{marginBottom:6}}, h(HrpClSlLine,{ name:me.employee_name, doj:me.doj }), h("div",{style:{fontSize:11.5,color:colors.muted,marginTop:2}},"Casual leave: at most "+cfg.leave.cl_max+" days at a stretch. Sick leave: may be for today (no notice needed); over "+cfg.leave.sl_cert_days+" days needs a medical certificate. Unused casual / sick leave lapses at the end of your service year.")) : null,
     h("div",{style:{display:"flex",gap:6,flexWrap:"wrap",marginBottom:10}}, kinds.map(k=>h("button",{key:k,"data-testid":"hrp-kind-"+k,onClick:()=>{ setKind(k); setMsg(null); },style:{...btnSmall,background:kind===k?"#1c1f1a":"#fff",color:kind===k?"#fff":colors.muted}}, HRP_KINDS[k].icon+" "+HRP_KINDS[k].l))),
+    (kind==="tour" || kind==="claim") ? h(HrpTourForm,{ key:kind+(tour?tour.id:""), kind, me, user, ctx, tour, onDone }) : h("div",null,
     h("div",{style:{display:"flex",gap:10,flexWrap:"wrap"}},
       HRP_KINDS[kind].dates ? hrpFld(kind==="relieving"?"Last working day asked *":"From *", h("input",{type:"date",value:f.from_date,onChange:e=>set("from_date",e.target.value),style:hrpIn})) : null,
       HRP_KINDS[kind].dates && !["missed_punch","relieving","late_report"].includes(kind) ? hrpFld("To", h("input",{type:"date",value:f.to_date,min:f.from_date,onChange:e=>set("to_date",e.target.value),style:hrpIn})) : null,
@@ -122145,7 +122562,7 @@ function HrpApply({ user, ctx, cfg, start, forEmp, onDone }){
       h("div",{style:{fontWeight:700,marginTop:6}},"Claimable "+hrpRs(claimTotal)+" · less advance "+hrpRs(tour.amount)+" · "+(claimTotal-hrpN(tour.amount)>=0?"payable ":"to recover ")+hrpRs(Math.abs(claimTotal-hrpN(tour.amount))))) : null,
     h("div",{style:{marginTop:10,display:"flex",gap:8,alignItems:"center"}}, h("button",{"data-testid":"hrp-submit",disabled:busy,onClick:submit,style:{...btnPrimary,opacity:busy?0.6:1}},busy?"Sending…":"Send for approval"),
       h("span",{style:{fontSize:12,color:colors.muted}},"Approval: "+HRP_KINDS[kind].steps.map(s=>({hod:"your HOD",hodhr:"your HOD (HR if you are the HOD)",accounts:"Accounts",hr:"HR",sa:"a Super Admin"}[s])).join(" → "))),
-    msg ? hrpNote(msg[0], msg[1]) : null);
+    msg ? hrpNote(msg[0], msg[1]) : null));
 }
 // ---- phone punch: time, place and a selfie (staff only; workers use the machine) ----
 function hrpDist(a,b,c,d){ const R = 6371e3, r = Math.PI/180; const x = Math.sin((c-a)*r/2)**2 + Math.cos(a*r)*Math.cos(c*r)*Math.sin((d-b)*r/2)**2; return 2*R*Math.asin(Math.sqrt(x)); }
@@ -122183,7 +122600,7 @@ function HrpPunch({ user, ctx, cfg }){
 }
 // ---- approvals: what waits for me (HOD, Accounts, HR, Super Admin) ----
 function HrpApprovals({ user, ctx }){
-  const [rows,setRows] = useState(null); const [note,setNote] = useState({}); const [busy,setBusy] = useState(0); const [all,setAll] = useState(false);
+  const [rows,setRows] = useState(null); const [note,setNote] = useState({}); const [busy,setBusy] = useState(0); const [all,setAll] = useState(false); const [tpdf,setTpdf] = useState(null);
   const load = async()=>{ await loadPostPeople(); await superAdminNames(); const { data, error } = await sb.from("hr_request_tbl").select(HRP_REQ_COLS).eq("status","pending").order("created_at"); if(error) return setRows({ err:error });
     try{ const sl = await sb.from("hr_request_tbl").select("id").eq("status","pending").not("slip_b64","is",null); HrpApprovals.slips = new Set(((sl && sl.data)||[]).map(x=>x.id)); }catch(e){ HrpApprovals.slips = new Set(); }
     const emps = ctx.allEmps; setRows((data||[]).map(r=>({ r, e:emps.find(x=>x.employee_name===r.employee_name)||{ employee_name:r.employee_name, department:r.department } })).map(x=>{ const nx = (x.r.steps||[]).find(s=>!s.at); return { ...x, nx, can: nx ? hrpCanStep(nx.step, x.r, x.e, ctx) : false, mine: nx ? (nx.step==="sa" ? false : hrpCanStep(nx.step, x.r, x.e, { ...ctx, isSA:false })) : false }; })); };
@@ -122201,17 +122618,21 @@ function HrpApprovals({ user, ctx }){
         h("div",{style:{fontSize:13,marginTop:4}}, [x.r.leave_type, x.r.from_date?fmtDMY(x.r.from_date)+(x.r.to_date&&x.r.to_date!==x.r.from_date?" – "+fmtDMY(x.r.to_date):""):"", x.r.days?x.r.days+" day(s)":"", x.r.amount?hrpRs(x.r.amount):""].filter(Boolean).join(" · ")),
         x.r.short_notice ? h("div",{style:{fontSize:12.5,color:colors.danger,fontWeight:700}},"Short notice — approving gives the HOD's permission.") : null,
         x.r.reason ? h("div",{style:{fontSize:13,whiteSpace:"pre-wrap",background:"#fafaf6",borderRadius:6,padding:"6px 8px",marginTop:4}},x.r.reason) : null,
+        (x.r.kind==="tour" || x.r.kind==="claim") && P.v===2 ? h("div",{style:{marginTop:4}}, h("div",{style:{fontSize:12.5}}, [P.purpose, P.contract, "from "+(P.home||""), x.r.kind==="tour" ? "advance asked "+hrpRs(x.r.amount) : "advance paid "+hrpRs(P.advance)+" · "+(hrpN(P.net)>=0?"payable "+hrpRs(P.net):"to recover "+hrpRs(-hrpN(P.net))+" (next payslip)")].filter(Boolean).join(" · ")),
+          (P.days||[]).some(d=>d.overLg||d.overCv) ? h("div",{style:{fontSize:12,color:colors.danger,fontWeight:700}},"Above the limit on "+(P.days||[]).filter(d=>d.overLg||d.overCv).map(d=>fmtDMY(d.date)).join(", ")+" — reasons in Notes.") : null,
+          h(TourDayTable,{ p:P, kind:x.r.kind, onBill:tourOpenBill }),
+          h("button",{onClick:async()=>{ try{ setTpdf({ doc: await tourPdfDoc(x.r, x.e), name:(x.r.kind==="claim"?"Tour_claim_":"Tour_request_")+x.r.id+".pdf" }); }catch(e){ alert("The PDF could not be made: "+(e.message||e)); } },style:{...btnSmall,marginTop:4}},"👁 PDF preview")) :
         x.r.kind==="tour" ? h("div",{style:{fontSize:12.5,marginTop:4}},"To "+(P.city||"")+" (tier "+(P.tier||"?")+") from "+(P.from_place||"")+" · "+(P.purpose||"")+(P.contract?" · "+P.contract:"")+" · "+(P.mode||"")+" · hotel "+(P.hotel||"")+(P.estimate!=null?" · estimate "+hrpRs(P.estimate):"")) : null,
         /^profile/.test(x.r.kind) ? h("div",{"data-testid":"hrp-prof-changes",style:{fontSize:12.5,marginTop:4}}, Object.entries(P.changes||{}).map(([k,v])=>{ const lb = (([...ME_PROF, ...ME_BANK].find(z=>z[0]===k))||[k,k])[1];   // 2026-12-16T14:00:00Z payroll1
             return h("div",{key:k}, h("b",null,lb+": "), h("span",{style:{color:colors.muted,textDecoration:"line-through"}}, (P.before||{})[k]||"—"), " → ", h("b",null,v)); }),
           P.cheque ? h("a",{href:P.cheque,target:"_blank",rel:"noreferrer"},"Cancelled cheque / passbook (Drive)") : null, h("div",{style:{color:colors.muted,fontSize:11.5}},"Approving writes this onto the employee record.")) : null,
-        x.r.kind==="claim" ? h("div",{style:{fontSize:12.5,marginTop:4}}, (P.lines||[]).map((l,i)=>h("div",{key:i}, fmtDMY(l.date)+" · "+(l.city||"")+" · lodging "+hrpRs(l.lod)+" · boarding "+hrpRs(l.bd)+" · conveyance "+hrpRs(l.cv)+(l.paid_by==="Self"&&hrpN(l.fare)?" · fare "+hrpRs(l.fare):"")+(hrpN(l.other)?" · "+(l.other_what||"other")+" "+hrpRs(l.other):"")+" = "+hrpRs(l.total))),
+        x.r.kind==="claim" && P.v!==2 ? h("div",{style:{fontSize:12.5,marginTop:4}}, (P.lines||[]).map((l,i)=>h("div",{key:i}, fmtDMY(l.date)+" · "+(l.city||"")+" · lodging "+hrpRs(l.lod)+" · boarding "+hrpRs(l.bd)+" · conveyance "+hrpRs(l.cv)+(l.paid_by==="Self"&&hrpN(l.fare)?" · fare "+hrpRs(l.fare):"")+(hrpN(l.other)?" · "+(l.other_what||"other")+" "+hrpRs(l.other):"")+" = "+hrpRs(l.total))),
           h("b",null,"Total "+hrpRs(x.r.amount)+" · advance "+hrpRs(P.advance)+" · "+(hrpN(x.r.amount)-hrpN(P.advance)>=0?"payable ":"recover ")+hrpRs(Math.abs(hrpN(x.r.amount)-hrpN(P.advance))))) : null,
         (HrpApprovals.slips && HrpApprovals.slips.has(x.r.id)) ? h("button",{onClick:async()=>{ const { data, error } = await sb.from("hr_request_tbl").select("slip_b64").eq("id",x.r.id).maybeSingle(); if(error || !data || !data.slip_b64) return alert("The signed slip could not be read"+(error?": "+error.message:".")); hrpOpenB64(data.slip_b64,"slip.jpg"); },style:{...btnSmall,marginTop:4}},"🖼 The signed slip") : null,
         h("div",{style:{display:"flex",gap:6,marginTop:8,alignItems:"center",flexWrap:"wrap"}}, h("input",{value:note[x.r.id]||"",onChange:e=>setNote(n=>({...n,[x.r.id]:e.target.value})),placeholder:"Note (needed to reject)",style:{...hrpIn,flex:"1 1 240px"}}),
-          h("button",{"data-testid":"hrp-approve",disabled:busy===x.r.id,onClick:()=>act(x,true),style:{...btnPrimary,background:"#0f7a5c",padding:"7px 14px"}},K.override?"✓ Approve (Override code)":"✓ Approve"),
+          h("button",{"data-testid":"hrp-approve",disabled:busy===x.r.id,onClick:()=>act(x,true),style:{...btnPrimary,background:"#0f7a5c",padding:"7px 14px"}},K.override?"✓ Approve (Override code)":x.r.kind==="tour"&&x.nx&&x.nx.step==="accounts"?"✓ Advance paid":x.r.kind==="claim"&&x.nx&&x.nx.step==="accounts"?"✓ Checked — to MD":"✓ Approve"),
           h("button",{disabled:busy===x.r.id,onClick:()=>act(x,false),style:{...btnSecondary,color:colors.danger}},"✗ Reject")));
-    }));
+    }), h(HrpPdf,{ doc:tpdf&&tpdf.doc, name:tpdf&&tpdf.name, onClose:()=>setTpdf(null) }));
 }
 // ---------------- HR: EMPLOYEE 360 ----------------
 const HRP_JOIN = [   // the joining checklist — mandatory items (*) must be done before payroll is switched on
