@@ -77,7 +77,7 @@ td:hover > .hoverPeekPop { display:block; }
 // sessionStorage guard prevents a reload loop if version.txt is ever
 // missing, unreachable, or the network is offline.
 (function(){
-  var APP_BUILD_VERSION = "2026-12-20T11:00:00Z";
+  var APP_BUILD_VERSION = "2026-12-20T13:00:00Z";
   // Published so the app can read it — issue reports record the build they
   // were raised on, which answers a good share of them outright. ONE source:
   // declaring a second copy in the app script would drift on the first build
@@ -16515,7 +16515,8 @@ function DocumentsBox({ mode, entityRef, user, isAdminOrAbove, withMandatoryAuth
     if(!res.ok){ alert(res.reason); return; } }
     setOverride({ rev: expectedNext(doc.revisions).rev });
   };
-  const saveNext = async()=>{
+  const saveNext = async(opts)=>{   // 2026-12-20T13:00:00Z opts.viaMail: send the file by mail first, log the Out when the mail has gone (opts.mailRow)
+    if(opts && !opts.viaMail && !opts.mailRow) opts = null;   // a click event
     const d = current && current.doc; if(!d) return;
     const exp = expectedNext(d.revisions);
     const revsD = d.revisions||[]; const lastE = revsD[0]||null;
@@ -16545,6 +16546,19 @@ function DocumentsBox({ mode, entityRef, user, isAdminOrAbove, withMandatoryAuth
     if(!String(nx.what).trim()){ alert("Say what changed in this entry."); return; }
     if(!String(nx.notes).trim()){ alert("Notes is required for this entry too."); return; }
     if(docNeedsCrs(nx.dir, nx.status, nx.noDoc) && !String(nx.crs||"").trim()){ alert("“"+nx.status+"” means the client has comments — attach the CRS (Comment Resolution Sheet).\n\nIf the client sent one, save it with the document (tick it as CRS) or in the CRS box. If not, press “⬇ CRS template for this order”, fill it and attach it."); return; }   // 2026-12-15T22:30:00Z (#45)
+    if(opts && opts.viaMail){
+      if(nx.dir!=="Out"){ alert("Only an Out entry (we send it) goes by mail."); return; }
+      let att = null; setBusy(true);
+      try{ if(nx.file) att = await mail3Stage(nx.file, d.doc_number+"_Rev"+rev+(sfx?"-"+sfx:"")+((String(nx.file.name).match(/\.[a-z0-9]{2,5}$/i)||[".pdf"])[0]), nx.file.type);
+        else { const x = await mail3DocFile({ id:d.id, doc_number:d.doc_number }, { rev_number:rev, link:String(nx.link||"").trim() }); att = { name:x.name, mime:x.mime, size:x.size, bucket:x.bucket, path:x.path }; } }
+      catch(e){ setBusy(false); alert(String(e.message||e)); return; }
+      setBusy(false);
+      const nxNow = nx;
+      await mail3StepMail(user, { contract:entityRef, subject:d.doc_number+" Rev "+rev+(sfx?"-"+sfx:"")+" — "+(d.doc_name||"")+" — "+entityRef, copyName:d.doc_number+" Rev"+rev,
+        body:"Dear Sir / Madam,\n\nPlease find attached "+d.doc_number+" Rev "+rev+(d.doc_name?" ("+d.doc_name+")":"")+" for your review"+(String(nxNow.what||"").trim()?" — "+String(nxNow.what).trim():"")+".",
+        files:[async()=>att], step:{ kind:"doc_out", doc:d.doc_number, rev, needAtt:"the document file", label:d.doc_number+" Rev "+rev+" Out logged" },
+        onSent:async(m)=>{ await saveNext({ mailRow:m }); } });
+      return; }
     setBusy(true);
     try{
       let path = await uploadDocFile(entityRef, nx.file);
@@ -16554,7 +16568,7 @@ function DocumentsBox({ mode, entityRef, user, isAdminOrAbove, withMandatoryAuth
       const { error } = await sb.from("universal_document_history_tbl").insert({
         document_id:d.id, doc_number:d.doc_number, rev_number:rev, direction:nx.dir, status:nx.status,
         link:nx.noDoc ? "" : String(nx.link).trim(), file_path:path, lives_in_supabase:!!path, reason:xtra+String(nx.what).trim(),
-        notes:(nx.noDoc ? "Reply by phone / email — screenshot attached. " : "")+String(nx.notes).trim(), changed_by:user?.username||"unknown",
+        notes:(nx.noDoc ? "Reply by phone / email — screenshot attached. " : "")+String(nx.notes).trim()+(opts && opts.mailRow ? " · Sent by mail from the app to "+(opts.mailRow.to_addrs||"")+(opts.mailRow.drive_folder?" (Drive copy: "+opts.mailRow.drive_folder+")":"") : ""), changed_by:user?.username||"unknown",
         changed_at: dt===todayD ? new Date().toISOString() : dt+"T12:00:00", ...(String(nx.crs||"").trim() ? { crs_link:String(nx.crs).trim() } : {}) });
       if(error){ if(/crs_link/.test(error.message||"")) throw new Error("Run "+CRS_SQL+" first (both companies) — the CRS can't be kept yet."); throw error; }
       if(nx.fulfil) await sb.from("document_requests_tbl").update({fulfilled_document_id:d.id}).eq("id",nx.fulfil);
@@ -16938,6 +16952,7 @@ function DocumentsBox({ mode, entityRef, user, isAdminOrAbove, withMandatoryAuth
               openSame.map(r=>h("option",{key:r.id,value:r.id},r.category+(r.item_sl_no!=null?" · Sl "+r.item_sl_no:""))))) : h("div",null)),
         h("div",{style:{display:"flex",justifyContent:"flex-end",gap:8,marginTop:12}},
           h("button",{onClick:()=>{ setNxOpen(false); setOverride(null); setDirMissing(false); },disabled:busy,style:btnSecondary},"Cancel"),
+          nx.dir==="Out" && !nx.noDoc ? h("button",{"data-testid":"doc-out-mail",onClick:()=>saveNext({ viaMail:true }),disabled:busy,title:"Sends this file to the client from the app (the file itself, never a link) and logs this Out when the mail has gone",style:{...btnPrimary,background:"#0b57d0",borderColor:"#0b57d0",padding:"8px 16px",fontSize:12.5,opacity:busy?0.5:1,marginRight:8}},"✉ Send by mail & log Rev "+rev+" Out") : null,
           h("button",{onClick:saveNext,disabled:busy,style:{...btnPrimary,background:"#1f5c40",padding:"8px 16px",fontSize:12.5,opacity:busy?0.5:1}},busy?"Saving…":("Log Rev "+rev+(nx.dir?" — "+nx.dir:""))))),
       h("div",{style:{marginTop:14}},
         h("div",{style:{fontSize:12,fontWeight:700,marginBottom:6}},"Notes on this document"),
@@ -18034,7 +18049,7 @@ function OaAddressBox({ contractInfo, user, onChanged }){
           h("button",{onClick:()=>setOpen(false),disabled:busy,style:btnSecondary},"Cancel"),
           h("button",{"data-testid":"oa-adr-save",onClick:save,disabled:busy||dcs===null,style:{...btnPrimary,background:"#0f6e56"}},busy?"Saving…":"Save")))) : null);
 }
-function ContractStatusBanner({ contractInfo, quoteHeaderRow, user, onChanged, onEditDetails, onPoFieldsSaved, tabs }){
+function ContractStatusBanner({ contractInfo, quoteHeaderRow, user, onChanged, onEditDetails, onPoFieldsSaved, tabs, makeOaPdf }){
   const isAdminOrAbove = user.role==="admin" || user.role==="super_admin";
   const isSuperAdmin = user.role==="super_admin";
   const roleFor = { commercial_approved:"accounts_admin", testing_approved:"qc", technical_approved:"sales" };   // 238: Everything else = the FSE or the Sales Head; QC is not asked
@@ -18077,6 +18092,7 @@ function ContractStatusBanner({ contractInfo, quoteHeaderRow, user, onChanged, o
   const [oaTo,setOaTo] = useState(""); const [oaCc,setOaCc] = useState(false);   // 2026-11-04T04:00:00Z: who it went to, Deepak in CC
   const [oaErr,setOaErr] = useState("");
   const [oaBusy,setOaBusy] = useState(false);
+  const oaDateS = oaDate, oaToS = oaTo, oaCcS = oaCc, oaLinkS = oaLink, oaNoteS = oaNote, oaWhoS = oaWho;   // 2026-12-20T13:00:00Z
   const allApproved = soAllApproved(contractInfo);   // 238: Commercial + Everything else
   const oaIssued = !!contractInfo.oa_issued_on;
   useEffect(()=>{
@@ -18085,12 +18101,13 @@ function ContractStatusBanner({ contractInfo, quoteHeaderRow, user, onChanged, o
     setOaLink(contractInfo.oa_evidence_link||""); setOaNote(contractInfo.oa_issue_note||"");
   },[contractInfo.contract_number, contractInfo.oa_issued_on]);
 
-  const recordIssued = async()=>{
+  const recordIssued = async(ov)=>{   // 2026-12-20T13:00:00Z ov: sent from the app mail
+    const fm = !!(ov && ov.fromMail); const oaDate = fm ? ov.d : oaDateS, oaTo = fm ? ov.to : oaToS, oaCc = fm ? true : oaCcS, oaLink = fm ? (ov.link||"") : oaLinkS, oaNote = fm ? "Sent from the app mail" : oaNoteS, oaWho = fm ? (user?.username||"") : oaWhoS;
     setOaErr("");
     if(!oaDate){ setOaErr("Enter the date the OA actually went out."); return; }
     if(oaDate > new Date().toISOString().slice(0,10)){ setOaErr("That date is in the future."); return; }
     if(!allApproved){ setOaErr("All three approvals must be in before the OA can be issued."); return; }
-    if(!oaIssued && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(String(oaTo).trim())){ setOaErr("Give the customer email the O.A was sent to."); return; }
+    if(!oaIssued && !/^[^@\s]+@[^@\s]+\.[^@\s]+/.test(String(oaTo).trim())){ setOaErr("Give the customer email the O.A was sent to."); return; }
     if(!oaIssued && !oaCc){ setOaErr("Tick that "+OA_CC+" was in CC — send it again with "+OA_CC+" in CC if not."); return; }
     { const mb = await oaIssueCheck(contractInfo.contract_number, contractInfo); if(mb.block){ setOaErr("OA blocked — "+mb.block); return; } if(mb.warn && !confirm(mb.warn+"\n\nIssue the OA anyway?")) return; }   // 301
     setOaBusy(true);
@@ -18645,7 +18662,17 @@ function ContractStatusBanner({ contractInfo, quoteHeaderRow, user, onChanged, o
       contractInfo.oa_recorded_at?(" on "+String(contractInfo.oa_recorded_at).slice(0,10)):"") : null,
     oaErr ? h("div",{style:{fontSize:11.5,color:colors.danger,marginBottom:8}},oaErr) : null,
     h("div",{style:{display:"flex",gap:8,justifyContent:"flex-end",flexWrap:"wrap"}},
-      h("button",{disabled:oaBusy,onClick:recordIssued,style:btnPrimary},
+      (!oaIssued && makeOaPdf) ? h("button",{"data-testid":"oa-send-mail",disabled:oaBusy,title:"Sends the OA PDF from the app in the customer's PO mail thread, "+OA_CC+" in CC; it is recorded as issued when the mail goes",style:{...btnPrimary,background:"#0b57d0",borderColor:"#0b57d0"},
+        onClick:async()=>{ setOaErr(""); if(!allApproved){ setOaErr("All three approvals must be in before the OA can be sent."); return; }
+          { const mb = await oaIssueCheck(contractInfo.contract_number, contractInfo); if(mb.block){ setOaErr("OA blocked — "+mb.block); return; } }
+          const cn = String(contractInfo.contract_number); let po = null;
+          try{ const { data } = await sb.from("mail_tbl").select("id,from_addr,kind,received_at").eq("contract_number",cn).neq("direction","out").order("received_at",{ ascending:true }).limit(20); po = (data||[]).find(x=>x.kind==="po_loi") || (data||[])[0] || null; }catch(e){}
+          await mail3StepMail(user, { contract:cn, customer:contractInfo.customer_name, to:(po&&po.from_addr)||"", cc:OA_CC, replyTo:po?po.id:null, makePdf:makeOaPdf,
+            subject:"Order Acceptance "+cn+(contractInfo.basis_number?" — your PO "+contractInfo.basis_number:""), copyName:"OA "+cn,
+            body:"Dear Sir / Madam,\n\nThank you for your order"+(contractInfo.basis_number?" "+contractInfo.basis_number:"")+". Please find attached our Order Acceptance "+cn+".\nKindly go through it and confirm.",
+            step:{ kind:"oa", needAtt:"the OA PDF", label:"OA "+cn+" recorded as issued" },
+            onSent:async(m)=>{ await recordIssued({ fromMail:true, d:toISODate(new Date()), to:mail3Addr(m.to_addrs)[0]||m.to_addrs, link:m.drive_folder||"" }); } }); } },"✉ Send OA by mail from the app") : null,
+      h("button",{disabled:oaBusy,onClick:()=>recordIssued(),style:btnPrimary},
         oaBusy?"Saving\u2026":(oaIssued?"Update":"Record as issued")),
       (oaIssued && isAdminOrAbove) ? h("button",{onClick:unissue,style:btnSmall},"Un-issue") : null,
       h("button",{onClick:()=>{setOaOpen(false); setOaErr("");},style:btnSmall},"Close")));
@@ -26926,7 +26953,7 @@ function SavedEstimates({ autoFile, user, sessionCompany, openTarget, onConsumed
       mode==="contract" && contractInfo && qtOn && h("div",{"data-qsec":"dins"}, qTab==="dins" ? h(OaDocInsights,{ key:"di"+contractInfo.contract_number, cn:contractInfo.contract_number, user }) : null),
       mode==="contract" && contractInfo && qtOn && h("div",{"data-qsec":"terms"}, qTab==="terms" ? h(OaMilestonesTab,{ key:"ms"+contractInfo.contract_number, cn:contractInfo.contract_number, user }) : null),
       mode==="contract" && contractInfo && qtOn && h(OaSubBar,{ cur:oaSub, onPick:setOaSub, contractInfo }),
-      mode==="contract" && contractInfo && h(ContractStatusBanner,{contractInfo, quoteHeaderRow, user, tabs:qtOn, onChanged:onContractInfoChanged, onEditDetails:()=>setShowEditContractDetails(true),
+      mode==="contract" && contractInfo && h(ContractStatusBanner,{contractInfo, quoteHeaderRow, user, tabs:qtOn, makeOaPdf:()=>attemptGenerateQuotePdf(), onChanged:onContractInfoChanged, onEditDetails:()=>setShowEditContractDetails(true),
         onPoFieldsSaved:(po_number,po_date)=>{
           setRefs(rs=>rs.map(r=>r.reference_number===contractInfo.contract_number?{...r,po_number,po_date}:r));
           if(openRef && openRef.reference_number===contractInfo.contract_number) setOpenRef(r=>({...r,po_number,po_date}));
@@ -41313,6 +41340,7 @@ function FaqScreen(){
 // Manually maintained — a new entry is added here each time a new Index.html
 // is shipped, alongside the corresponding User Manual update. Super Admin only.
 const VERSION_HISTORY = [
+  { date:"20 Dec 2026", summary:"Built on 2026-12-20T13:00:00Z, on top of 2026-12-20T11:00:00Z. No SQL; the new gmail-mail program goes with it. MAIL — REAL ATTACHMENTS, NEVER LINKS: files are attached as files (from the computer, Document Control — the company Drive or the app — and a forward takes the original files from Gmail); the 🔗 Link button is gone and a mail with a Drive / SharePoint / file-sharing link in it is refused. One file over 18 MB is refused with what to do; more than 18 MB in all goes as Part 1 of N, Part 2 of N… mails, and the step ticks only when every part has gone (Send again re-sends only what failed). ✉ SEND BY MAIL ON THE STEPS: OA (from the Order Acceptance, in the PO thread, CC kept) → recorded as issued; Document Control Out → logged when the mail goes; PI and tax invoice → marked sent; QC dossier → marked sent; with a Drive copy of what went. Chase letters, ship-to letters and RFQs as before." },
   { date:"20 Dec 2026", summary:"Built on 2026-12-20T11:00:00Z, on top of 2026-12-20T09:00:00Z. NEEDS SQL: structure_mail_part3_2026-12-20.sql (Flometriq) and the new gmail-mail program. EMAIL PART 3 — ✉ Mail looks like Gmail: ✏️ Compose, Reply, Reply all, Forward from the app; From = the mailboxes your post may use; Document Control files only at their latest revision; 📤 Sent, ⚠ Sent outside the app, 📝 Drafts, ↩ Bounced lists; Gmail kept in step (Done / Not for action labels, read). 📮 Mailboxes (Super Admins): add a mailbox with a form, check access, start reading, test send, trial, lockout ticks. Chase letters and RFQs can go by mail from the app and tick themselves. Every screen's top bar shows your name, post and a clock (the computer's clock, no database reads). PONNARASI — ICEGATE mails from finance@ make one card per Shipping Bill / Bill of Entry in a 🛃 ICEGATE list on the Finance Director and Accounts boards; one-time codes stay in ✉ Mail. VENDOR POSTS — registration refused / registered cards go to the Purchase Manager post (the filler gets a copy for information); the blacklisted card goes to the Purchase Manager and QC posts; only Purchase and QC posts propose a blacklist." },
   { date:"20 Dec 2026", summary:"Built on 2026-12-20T09:00:00Z, on top of 2026-12-20T07:00:00Z. NEEDS SQL: structure_vendor_build_2026-12-20.sql (both companies). VENDOR BUILD — Purchase › Vendors: 📝 VENDOR REGISTRATION (anyone in Purchase fills it; seal & stamp pictures, cancelled cheque, a QC visit or a video inspection mandatory; ALL FOUR sign — Purchase Manager, QC Manager, Finance (Finance Director or Accounts), a Super Admin; any one can refuse with a reason; registered = Approved for a year, then a yearly review; bank / GSTIN of a registered vendor changes only with Finance AND a Super Admin; from 1-2-2027 a PO goes only to a registered vendor). ⛔ BLACKLIST (anyone in Purchase or QC proposes with evidence, a Super Admin decides; blacklisted = no RFQ, no PO from that moment, never best buy; off the blacklist by a Super Admin only, then a fresh registration). 📈 VENDOR INSIGHTS (rating A–D from PO/GRN dates, QC incoming results, MTC awaited, quotes against L1, RFQ replies; weights set by a Super Admin; track by month; below 50 two months running → review). Purchase › Procurement: 📨 VENDOR ENQUIRIES (RFQ) — from a Purchase BOM (📨 Make an RFQ) or typed, 🔗 the same items on other open Purchase BOMs, RFQ PDF and mail from the purchase@ mailbox, replies typed in (castings with weight), ★ best buy per line, ✂ one vendor or split, award line-wise writes the quotes into the Purchase BOMs. ★ BEST BUY on every Purchase BOM line: landed cost (rate + extras), credit at 1% a month, delivery against the new Needed by date, rating margins B 3% / C 8% / D 15%, casting weight approval, last paid +10% warning." },
   { date:"20 Dec 2026", summary:"Built on 2026-12-20T07:00:00Z, replaces 2026-12-20T05:00:00Z (whose SQL stopped: the patterns list from 18 Dec already had a pattern_tbl). NEEDS SQL: structure_castings_patterns_2026-12-20b.sql (both companies). One pattern register only: the Stores › 🧩 Patterns list (foundry + pattern no.) and Purchase › 🧩 Dies & Patterns are now the same screen and the same table; the 18 Dec rows stay, each needs its casting linked (🔗 Link casting) to get its Pattern- name. Everything else as in 2026-12-20T05:00:00Z." },
@@ -77984,10 +78012,10 @@ function QcDossierPanel({ cn, user, onChanged }){
       pdfShow(docMeta(w,{ key:"qc-f-08", ref:"MDR-"+cn, contract:String(cn) }), "Dossier_"+cn+".pdf");
     }catch(e){ setErr("Dossier not made: "+(e.message||e)); }
     setBusy(""); };
-  const markSent = async()=>{ const f = sent; const link = String(f.link||"").trim();
-    if(!/^https?:\/\/\S+$/i.test(link)){ setErr("Paste the Drive link of the sent dossier (it starts with https://)."); return; }
+  const markSent = async(ov)=>{ const fm = !!(ov && ov.fromMail); const f = fm ? ov : sent; const link = String(f.link||"").trim();   // 2026-12-20T13:00:00Z ov: sent from the app mail
+    if(!/^https?:\/\/\S+$/i.test(link)){ setErr(fm ? "The dossier went by mail, but the Drive copy was not made — paste its Drive link in ✓ Mark sent… to finish." : "Paste the Drive link of the sent dossier (it starts with https://)."); return; }
     if(!f.on){ setErr("Give the date it was sent."); return; }
-    if(!confirm("Mark the dossier of "+cn+" as sent?\n\nThe "+files.length+" file"+(files.length===1?"":"s")+" will be DELETED from the app — only the Drive link stays.")) return;
+    if(!fm && !confirm("Mark the dossier of "+cn+" as sent?\n\nThe "+files.length+" file"+(files.length===1?"":"s")+" will be DELETED from the app — only the Drive link stays.")) return;
     setBusy("sent"); setErr("");
     try{ const paths = files.map(x=>x.path).filter(Boolean); for(let i=0;i<paths.length;i+=50){ try{ await sb.storage.from(DOSSIER_BUCKET).remove(paths.slice(i,i+50)); }catch(e){} }
       const nowIso = new Date().toISOString(); const log = files.map(x=>({ section:x.section, name:x.name, size:x.size }));
@@ -78019,6 +78047,14 @@ function QcDossierPanel({ cn, user, onChanged }){
           h("button",{style:{...b,padding:"0 6px",color:"#a3312a"},disabled:busy===f.id,onClick:()=>remove(f)},"✕")) : null))); }),
     h("div",{style:{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap",marginTop:10}},
       h("button",{"data-testid":"dossier-make",style:{...b,fontWeight:700},disabled:!files.length||busy==="make",onClick:make}, busy==="make"?"Making…":"📚 Make the dossier PDF (with index)"),
+      can.send && files.length ? h("button",{"data-testid":"dossier-mail-btn",style:{...b,background:"#0b57d0",color:"#fff",borderColor:"#0b57d0",fontWeight:700},title:"Sends every dossier file attached (split into parts of up to 18 MB); it is marked sent, with a Drive copy, when every part has gone",
+        onClick:async()=>{ setErr(""); const order = DOSSIER_SECTIONS.flatMap(sx=>files.filter(x=>x.section===sx)); const big = order.find(x=>(x.size||0) > MAIL3_ONE);
+          if(big){ setErr("\""+big.name+"\" is over 18 MB — it can't go in a mail. Replace it with a smaller PDF first."); return; }
+          await mail3StepMail(user, { contract:cn, customer:(D&&D.customer)||"", subject:"Quality dossier (MDR) — contract "+cn, copyName:"Dossier "+cn,
+            body:"Dear Sir / Madam,\n\nPlease find attached the quality dossier (MDR) for our contract "+cn+" — "+order.length+" document"+(order.length===1?"":"s")+".",
+            files:order.map(x=>async()=>({ name:x.name, mime:"application/pdf", size:x.size||0, bucket:DOSSIER_BUCKET, path:x.path })),
+            step:{ kind:"dossier", needAtt:"the dossier files", label:"dossier "+cn+" marked sent" },
+            onSent:async(m)=>{ await markSent({ fromMail:true, on:toISODate(new Date()), to:m.to_addrs, link:m.drive_folder||"" }); } }); } },"✉ Send by mail") : null,
       can.send && files.length ? h("button",{"data-testid":"dossier-sent-btn",style:{...b,background:"#15803d",color:"#fff",borderColor:"#15803d",fontWeight:700},onClick:()=>setSent({ link:"", on:toISODate(new Date()), to:"" })},"✓ Mark sent…") : null,
       !can.send ? h("span",{style:{fontSize:11,color:colors.muted}},"The QC Manager ("+postPersonText("qc")+") marks it sent.") : null),
     sent ? h("div",{"data-testid":"dossier-sent-form",style:{marginTop:10,border:"1px solid #86c5a4",background:"#f0faf4",borderRadius:7,padding:"8px 10px"}},
@@ -81185,12 +81221,74 @@ async function mail3Sig(user){ const me = await mailMe(user); const posts = mail
   return "--\n"+me+(posts[0] ? "\n"+postLabel(posts[0]) : "")+"\n"+(window.__coName || COMPANY_NAME || ""); }
 const mail3Addr = (s)=> String(s||"").split(/[,;]+/).map(x=>x.trim()).filter(Boolean);
 const mail3OkAddr = (a)=> /^[^@\s<>]+@[^@\s<>]+\.[a-z]{2,}$/i.test(String(a).replace(/^.*<|>$/g,"").trim());
-function mail3B64(file){ return new Promise((res,rej)=>{ const fr = new FileReader(); fr.onerror = ()=>rej(new Error("Could not read "+file.name)); fr.onload = ()=>res(String(fr.result).split(",")[1]||""); fr.readAsDataURL(file); }); }
-function mail3BlobB64(blob){ return new Promise((res,rej)=>{ const fr = new FileReader(); fr.onerror = ()=>rej(new Error("Could not read the PDF")); fr.onload = ()=>res(String(fr.result).split(",")[1]||""); fr.readAsDataURL(blob); }); }
+// 2026-12-20T13:00:00Z: files go as REAL attachments, never links. Each file is put ready in the app's storage (mailout/…) and the
+// mail program attaches it from there; Document Control files come from the company Drive or the app; a forward takes the files from Gmail.
+const MAIL3_BUCKET = "quote-documents";
+const MAIL3_ONE = 18*1024*1024;   // one mail (Gmail's limit is 25 MB with the encoding)
+const MAIL3_LINK_RX = /(https?:\/\/|www\.)[^\s]*(drive\.google\.|docs\.google\.|sharepoint\.com|onedrive\.|1drv\.ms|dropbox\.com|wetransfer\.com|box\.com\/s\/)/i;
+async function mail3Stage(blob, name, mime){
+  const nm = String(name||"file").replace(/[\\/:*?"<>|]/g,"_");
+  if(blob.size > MAIL3_ONE) throw new Error("\""+nm+"\" is "+(blob.size/1048576).toFixed(1)+" MB — one file can't be over 18 MB in a mail. Make it smaller (save the PDF smaller, or split the set into two files) and attach it again.");
+  const path = "mailout/"+Date.now()+"_"+Math.random().toString(36).slice(2,8)+"_"+nm.replace(/[^a-zA-Z0-9._-]/g,"_");
+  const { error } = await sb.storage.from(MAIL3_BUCKET).upload(path, blob, { contentType:mime||blob.type||"application/octet-stream" });
+  if(error) throw new Error("\""+nm+"\" could not be put ready for the mail: "+error.message);
+  return { name:nm, mime:mime||blob.type||"application/octet-stream", size:blob.size, bucket:MAIL3_BUCKET, path };
+}
 // make an app PDF (anything that ends in pdfShow) and get it as an attachment, instead of showing it
 function mail3CapturePdf(make){ return new Promise((res,rej)=>{ let done = false;
-  window.__pdfCapture = async(doc, name)=>{ done = true; try{ const blob = doc.output("blob"); res({ name, mime:"application/pdf", size:blob.size, data_b64:await mail3BlobB64(blob) }); }catch(e){ rej(e); } };
-  Promise.resolve().then(make).then(()=>setTimeout(()=>{ if(!done){ window.__pdfCapture = null; rej(new Error("The PDF was not made.")); } }, 15000)).catch(e=>{ window.__pdfCapture = null; rej(e); }); }); }
+  window.__pdfCapture = async(doc, name)=>{ done = true; try{ const blob = doc.output("blob"); res(await mail3Stage(blob, name||"document.pdf", "application/pdf")); }catch(e){ rej(e); } };
+  try{ appToast("Making the PDF for the mail…"); }catch(e){}
+  Promise.resolve().then(make).then(()=>setTimeout(()=>{ if(!done){ window.__pdfCapture = null; rej(new Error("The PDF was not made (it was stopped, or something it needs is missing) — so the mail did not open. Make the PDF once to see what is missing.")); } }, 90000)).catch(e=>{ window.__pdfCapture = null; rej(e); }); }); }
+// a Document Control revision → a real file (app storage, else the company Drive); a bare web link is refused
+async function mail3DocFile(d, r){
+  const label = d.doc_number+" Rev"+r.rev_number;
+  if(r.file_path && r.lives_in_supabase){
+    const { data, error } = await sb.storage.from("quote-documents").download(r.file_path);
+    if(error || !data) throw new Error(label+": the file could not be read from the app ("+(error?error.message:"missing")+").");
+    if(data.size > MAIL3_ONE) throw new Error(label+" is "+(data.size/1048576).toFixed(1)+" MB — over 18 MB, it can't go in a mail. Make it smaller and log it again.");
+    const ext = (String(r.file_path).match(/\.[a-z0-9]{2,5}$/i)||[".pdf"])[0];
+    return { name:(d.doc_number+"_Rev"+r.rev_number+ext).replace(/[\\/:*?"<>|\s]+/g,"_"), mime:data.type||"application/pdf", size:data.size, bucket:"quote-documents", path:r.file_path, doc_id:d.id, doc_number:d.doc_number, rev:Number(r.rev_number)||0 };
+  }
+  if(!r.link) throw new Error(label+" has no file. Upload the file in Document Control first.");
+  const st = await driveStatus().catch(()=>null);
+  if(!st || !st.connected) throw new Error("The app can't reach the company Drive just now, so "+label+" can't be attached. Tell a Super Admin ("+saNamesTxt()+").");
+  const rr = await driveCall("resolve", { url:r.link });
+  if(!rr || !rr.ok || !rr.item) throw new Error(label+" is only a web link — not a file in the company Drive. Upload the file in Document Control first (links never go to customers).");
+  if(rr.item.folder) throw new Error(label+" points to a folder, not a file. Log the file itself in Document Control.");
+  const op = await driveCall("open", { id:rr.item.id, code:"" });
+  if(!op || !op.ok) throw new Error(label+": "+((op&&op.why)||"the Drive did not give the file."));
+  const resp = await fetch(op.downloadUrl); if(!resp.ok) throw new Error(label+": the Drive did not give the file ("+resp.status+").");
+  const blob = await resp.blob();
+  const st2 = await mail3Stage(blob, rr.item.name || (d.doc_number+"_Rev"+r.rev_number+".pdf"), rr.item.mime || blob.type);
+  return { ...st2, doc_id:d.id, doc_number:d.doc_number, rev:Number(r.rev_number)||0 };
+}
+// split the files into mails of up to 18 MB each (largest first)
+function mail3Parts(atts){
+  const bins = []; atts.slice().sort((a,b)=>(b.size||0)-(a.size||0)).forEach(a=>{ const s = a.size||0; const bn = bins.find(x=>x.n + s <= MAIL3_ONE); if(bn){ bn.l.push(a); bn.n += s; } else bins.push({ l:[a], n:s }); });
+  return bins.length ? bins.map(b=>b.l) : [[]];
+}
+// who it goes to, by default: the customer's last mail on the contract, else the customer's main contact
+async function mail3ToFor(cn, customer){
+  try{ if(cn){ const { data } = await sb.from("mail_tbl").select("from_addr,direction,received_at").eq("contract_number",String(cn)).order("received_at",{ ascending:false }).limit(20);
+      const own = (MAIL.boxes||[]).map(b=>String(b.address||"").split("@")[1]).filter(Boolean);
+      const x = (data||[]).find(m=>m.direction!=="out" && m.from_addr && !own.some(dm=>String(m.from_addr).toLowerCase().endsWith("@"+dm))); if(x) return x.from_addr; } }catch(e){}
+  try{ if(customer){ const { data } = await sb.from("contacts").select("*").eq("company_name",customer).limit(20);
+      const xs = (data||[]).filter(c=>c && /@/.test(String(c.email||""))); const p = xs.find(c=>c.is_primary) || xs[0]; if(p) return p.email; } }catch(e){}
+  return "";
+}
+// one place to open the mail for a step ("✉ Send by mail") — refuses plainly when sending is not possible
+async function mail3StepMail(user, opts){
+  const cfg = await mail3SendCfg(true); await mailCfgLoad().catch(()=>{});
+  if(!cfg || !cfg.enabled){ appMsgBox("Sending from the app is not switched on yet — a Super Admin ("+saNamesTxt()+") does it in Grid setup › 📮 Mailboxes. Until then send it as before and use Mark sent."); return false; }
+  if(!mail3SendBoxes(user).length){ appMsgBox("Your post has no mailbox to send from. A Super Admin ("+saNamesTxt()+") gives mailboxes to posts in Grid setup › 📮 Mailboxes."); return false; }
+  let atts = [];
+  if(opts.makePdf){ try{ atts.push(await mail3CapturePdf(opts.makePdf)); }catch(e){ appMsgBox(String(e.message||e)); return false; } }
+  if(opts.files){ try{ for(const f of opts.files) atts.push(await f()); }catch(e){ appMsgBox(String(e.message||e)); return false; } }
+  const to = opts.to || await mail3ToFor(opts.contract, opts.customer);
+  mail3Compose({ user, to, cc:opts.cc||"", subject:opts.subject||"", body:opts.body||"", attachments:atts, contract:opts.contract||null, title:opts.title||null, replyTo:opts.replyTo||null, mode:opts.replyTo?"reply":"new",
+    step:{ ...(opts.step||{}), copy_drive:true, copy_name:opts.copyName||opts.subject||"" }, onSent:opts.onSent, onClose:opts.onClose });
+  return true;
+}
 
 // ---------- the compose window (bottom right, like Gmail) — mail3Compose({ ... }) opens it from anywhere ----------
 let MAIL3_HOST = null;
@@ -81205,84 +81303,105 @@ function mail3Compose(opts){
 function MailCompose({ user, box, to, cc, bcc, subject, body, replyTo, mode, attachments, contract, step, draftId, onSent, onClose, title }){
   const [boxes] = useState(()=>mail3SendBoxes(user));
   const [f,setF] = useState({ box:box && mail3SendBoxes(user).includes(String(box).toLowerCase()) ? String(box).toLowerCase() : (mail3SendBoxes(user)[0]||""), to:to||"", cc:cc||"", bcc:bcc||"", subject:subject||"", body:body||"" });
-  const [showBcc,setShowBcc] = useState(!!bcc); const [atts,setAtts] = useState(attachments||[]); const [sig,setSig] = useState("");
+  const [showBcc,setShowBcc] = useState(!!bcc); const [atts,setAtts] = useState((attachments||[]).filter(a=>a && !a.link)); const [sig,setSig] = useState("");
   const [busy,setBusy] = useState(""); const [err,setErr] = useState(""); const [cfg,setCfg] = useState(null); const [min,setMin] = useState(false); const [doc,setDoc] = useState(null); const [did,setDid] = useState(draftId||null);
-  const [dirty,setDirty] = useState(false);
+  const [dirty,setDirty] = useState(false); const [outs,setOuts] = useState(null);   // the rows of this mail (one per part) once Send was pressed
   useEffect(()=>{ mail3SendCfg(true).then(setCfg); mail3Sig(user).then(setSig); },[]);
   const set = (k,v)=>{ setF(x=>({ ...x, [k]:v })); setDirty(true); };
-  const size = atts.reduce((s,a)=>s+(a.data_b64 ? a.data_b64.length*0.75 : 0),0);
-  const addFiles = async(files)=>{ setErr(""); for(const file of Array.from(files||[])){ if(size + file.size > MAIL3_MAX){ setErr("Attachments over 18 MB — put big files in Drive and add the link instead (🔗)."); break; }
-    try{ const b = await mail3B64(file); setAtts(a=>[...a, { name:file.name, mime:file.type||"application/octet-stream", size:file.size, data_b64:b }]); setDirty(true); }catch(e){ setErr(String(e.message||e)); } } };
-  const addLink = ()=>{ const u = prompt("Drive (or any) link to put in the mail:"); if(!u) return; if(!/^https?:\/\//i.test(u.trim())){ setErr("A link starts with https://"); return; }
-    const n = prompt("What is it? (shown with the link)", "") || "Link"; setAtts(a=>[...a, { name:n, link:u.trim() }]); setDirty(true); };
+  const sizeOf = (a)=> a.size || (a.data_b64 ? a.data_b64.length*0.75 : 0);
+  const total = atts.reduce((s,a)=>s+sizeOf(a),0);
+  const nParts = mail3Parts(atts.map(a=>({ ...a, size:sizeOf(a) }))).length;
+  const addFiles = async(files)=>{ setErr(""); setBusy("files");
+    for(const file of Array.from(files||[])){ try{ const a = await mail3Stage(file, file.name, file.type); setAtts(x=>[...x, a]); setDirty(true); }catch(e){ setErr(String(e.message||e)); } }
+    setBusy(""); };
   const openDocs = async()=>{ setErr(""); const cn = (doc && doc.cn) || contract || prompt("Documents of which contract (or quote) number?"); if(!cn) return;
     setBusy("docs"); try{ const { data:ds } = await sb.from("universal_documents_tbl").select("id,doc_number,doc_name,category").eq("entity_id",String(cn)).eq("is_archived",false).limit(300);
-      const ids = (ds||[]).map(d=>d.id); let hs = []; for(let i=0;i<ids.length;i+=150){ const r = await sb.from("universal_document_history_tbl").select("id,document_id,rev_number,direction,status,link,created_at").in("document_id",ids.slice(i,i+150)); hs = hs.concat(r.data||[]); }
-      setDoc({ cn:String(cn), docs:(ds||[]).map(d=>({ ...d, revs:hs.filter(x=>x.document_id===d.id && x.link).sort((a,b)=>(Number(b.rev_number)||0)-(Number(a.rev_number)||0)) })).filter(d=>d.revs.length) }); }
+      const ids = (ds||[]).map(d=>d.id); let hs = []; for(let i=0;i<ids.length;i+=150){ const r = await sb.from("universal_document_history_tbl").select("id,document_id,rev_number,direction,status,link,file_path,lives_in_supabase,created_at").in("document_id",ids.slice(i,i+150)); hs = hs.concat(r.data||[]); }
+      setDoc({ cn:String(cn), docs:(ds||[]).map(d=>({ ...d, revs:hs.filter(x=>x.document_id===d.id && (x.link || x.file_path)).sort((a,b)=>(Number(b.rev_number)||0)-(Number(a.rev_number)||0)) })).filter(d=>d.revs.length) }); }
     catch(e){ setErr(String(e.message||e)); } setBusy(""); };
-  const pickDoc = (d, r)=>{ const max = Math.max(...d.revs.map(x=>Number(x.rev_number)||0)); setAtts(a=>[...a, { name:d.doc_number+" Rev"+r.rev_number+" — "+(d.doc_name||""), link:r.link, doc_number:d.doc_number, doc_id:d.id, rev:Number(r.rev_number)||0, latest:max, status:r.status||"" }]); setDirty(true); setDoc(null); };
-  // Document Control picks: must be the latest revision of that document (checked again at Send)
+  const pickDoc = async(d, r)=>{ setErr(""); const max = Math.max(...d.revs.map(x=>Number(x.rev_number)||0));
+    if((Number(r.rev_number)||0) < max){ setErr("⛔ "+d.doc_number+" Rev"+r.rev_number+" is not the latest — Rev"+max+" exists. Attach Rev"+max+"."); return; }
+    setBusy("doc"+d.id); try{ const a = await mail3DocFile(d, r); setAtts(x=>[...x, { ...a, latest:max }]); setDirty(true); setDoc(null); }catch(e){ setErr(String(e.message||e)); } setBusy(""); };
+  // Document Control picks: still the latest revision at Send?
   const revCheck = async()=>{ const ds = atts.filter(a=>a.doc_id); if(!ds.length) return "";
-    const r = await sb.from("universal_document_history_tbl").select("document_id,rev_number,status,created_at").in("document_id",ds.map(a=>a.doc_id)); if(r.error) return "";
+    const r = await sb.from("universal_document_history_tbl").select("document_id,rev_number").in("document_id",ds.map(a=>a.doc_id)); if(r.error) return "";
     const bad = ds.filter(a=>(r.data||[]).some(x=>x.document_id===a.doc_id && (Number(x.rev_number)||0) > a.rev));
-    return bad.length ? bad.map(a=>{ const top = Math.max(...(r.data||[]).filter(x=>x.document_id===a.doc_id).map(x=>Number(x.rev_number)||0)); return "⛔ "+a.doc_number+" Rev"+a.rev+" is not the latest — Rev"+top+" exists. Remove it and attach Rev"+top+"."; }).join("\n") : ""; };
-  const linksText = ()=>{ const ls = atts.filter(a=>a.link && !a.data_b64); return ls.length ? "\n\nAttached (links):\n"+ls.map(a=>"• "+a.name+": "+a.link).join("\n") : ""; };
-  const record = (status)=>({ box:f.box, from_name:null, to_addrs:f.to.trim()||null, cc_addrs:f.cc.trim()||null, bcc_addrs:f.bcc.trim()||null, subject:f.subject.trim(),
-    body_text:(f.body||"")+linksText()+(sig ? "\n\n"+sig : ""), attachments:atts, reply_to_mail:replyTo||null, mode:mode||"new", step:step||null, status, updated_at:new Date().toISOString() });
-  const saveDraft = async()=>{ setBusy("draft"); setErr(""); try{ const me = await mailMe(user); const rec = { ...record("draft"), from_name:me, created_by:me, created_post:mailMyPosts(user)[0]||null };
+    return bad.map(a=>{ const top = Math.max(...(r.data||[]).filter(x=>x.document_id===a.doc_id).map(x=>Number(x.rev_number)||0)); return "⛔ "+a.doc_number+" Rev"+a.rev+" is not the latest — Rev"+top+" exists. Remove it and attach Rev"+top+"."; }).join("\n"); };
+  const fullBody = ()=> (f.body||"")+(sig ? "\n\n"+sig : "");
+  const baseRec = (status)=>({ box:f.box, to_addrs:f.to.trim()||null, cc_addrs:f.cc.trim()||null, bcc_addrs:f.bcc.trim()||null, reply_to_mail:replyTo||null, mode:mode||"new", status, updated_at:new Date().toISOString() });
+  const saveDraft = async()=>{ setBusy("draft"); setErr(""); try{ const me = await mailMe(user); const rec = { ...baseRec("draft"), subject:f.subject.trim(), body_text:fullBody(), attachments:atts, step:step||null, from_name:me, created_by:me, created_post:mailMyPosts(user)[0]||null };
       const r = did ? await sb.from("mail_out_tbl").update(rec).eq("id",did).select().single() : await sb.from("mail_out_tbl").insert(rec).select().single();
       if(r.error) throw r.error; setDid(r.data.id); setDirty(false); appToast("Draft saved"); }catch(e){ setErr(/mail_out_tbl|schema cache/i.test(String(e.message))?"Run "+MAIL3_SQL+" first.":String(e.message||e)); } setBusy(""); };
+  const waitAll = async(ids)=>{ let rows = []; for(let i=0;i<90;i++){ const q = await sb.from("mail_out_tbl").select("*").in("id",ids); rows = q.data||[]; if(rows.length===ids.length && rows.every(x=>["sent","failed","bounced"].includes(x.status))) break; await new Promise(z=>setTimeout(z,1500)); }
+    return ids.map(id=>rows.find(x=>x.id===id)).filter(Boolean); };
+  const finish = async(rows, me)=>{ const bad = rows.filter(x=>x.status!=="sent");
+    if(!bad.length){ try{ await logAudit("INSERT","mail_out_tbl",rows.map(x=>x.id).join(","),"Mail sent from "+f.box+" to "+f.to+": "+f.subject+(rows.length>1?" ("+rows.length+" parts)":""), me, null, null); }catch(e){}
+      appToast(rows.length>1 ? "Sent — all "+rows.length+" parts" : "Sent from "+f.box); setDirty(false); mailBump();
+      try{ onSent && await onSent({ ...rows[0], to_addrs:f.to.trim(), drive_folder:(rows[0].step||{}).drive_folder||null, parts:rows }); }catch(e){ appMsgBox("The mail went, but the step could not be ticked: "+(e.message||e)); }
+      onClose && onClose(); return; }
+    const failed = bad.filter(x=>x.status==="failed"), waiting = bad.filter(x=>!["failed","bounced"].includes(x.status));
+    const pn = (x)=> rows.length>1 ? "Part "+(rows.indexOf(x)+1)+" of "+rows.length : "The mail";
+    if(failed.length) setErr(failed.map(x=>"✗ "+pn(x)+" did not go: "+(x.error||"")).join("\n")+(/refused access|permission|unauthorized_client/i.test(failed.map(x=>x.error).join(" ")) ? "\n\nThe Google send permission is not in place yet — a Super Admin does the one-time step in Grid setup › 📮 Mailboxes." : "")+"\n\nPress Send again — only what did not go is sent again. The step is ticked only when every part has gone.");
+    else setErr("Still sending… ("+waiting.length+" of "+rows.length+") — it goes on its own. Press Send again in a minute to check; the step is ticked when every part has gone.");
+    if(failed.length){ try{ await notifyPeople([me], "✉ "+f.subject+": "+failed.map(pn).join(", ")+" did not go — open ✉ Mail › ↩ Bounced / not sent.", "action"); }catch(e){} } };
   const send = async()=>{ setErr("");
-    if(!cfg || !cfg.enabled){ setErr("Sending from the app is not switched on yet. A Super Admin switches it on in ✉ Mail › 📮 Mailboxes (after the one-time Google permission step)."); return; }
-    if(!f.box){ setErr("You have no mailbox to send from. Mailboxes are given to posts in ✉ Mail › 📮 Mailboxes (Super Admins)."); return; }
+    const me = await mailMe(user);
+    if(outs){ setBusy("send"); try{ const q = await sb.from("mail_out_tbl").select("id,status").in("id",outs); const again = (q.data||[]).filter(x=>x.status==="failed").map(x=>x.id);
+        if(again.length){ const u = await sb.from("mail_out_tbl").update({ status:"queued", error:null, updated_at:new Date().toISOString() }).in("id",again); if(u.error) throw u.error; }
+        await finish(await waitAll(outs), me); }catch(e){ setErr(String(e.message||e)); } setBusy(""); return; }
+    if(!cfg || !cfg.enabled){ setErr("Sending from the app is not switched on yet. A Super Admin switches it on in Grid setup › 📮 Mailboxes (after the one-time Google permission step)."); return; }
+    if(!f.box){ setErr("You have no mailbox to send from. Mailboxes are given to posts in Grid setup › 📮 Mailboxes (Super Admins)."); return; }
     const all = [...mail3Addr(f.to), ...mail3Addr(f.cc), ...mail3Addr(f.bcc)]; if(!mail3Addr(f.to).length){ setErr("Who is it to? Fill To."); return; }
     const badA = all.find(a=>!mail3OkAddr(a)); if(badA){ setErr("\""+badA+"\" is not a mail address."); return; }
     if(!f.subject.trim()){ setErr("Give the subject."); return; }
+    if(MAIL3_LINK_RX.test(fullBody())){ setErr("⛔ The mail has a Drive / SharePoint / file-sharing link in it. Links never go to customers — remove the link and attach the file instead (📎 Computer or 📄 Document Control)."); return; }
+    if(step && step.needAtt && !atts.length){ setErr("Attach "+step.needAtt+" — this mail ticks “"+(step.label||"the step")+"”, so the file must go with it."); return; }
+    const huge = atts.find(a=>sizeOf(a) > MAIL3_ONE); if(huge){ setErr("\""+huge.name+"\" is over 18 MB — it can't go in a mail. Make it smaller and attach it again."); return; }
     setBusy("send");
     try{ const rc = await revCheck(); if(rc){ setErr(rc); setBusy(""); return; }
-      const me = await mailMe(user); const rec = { ...record("queued"), from_name:me, created_by:me, created_post:mailMyPosts(user)[0]||null };
-      const r = did ? await sb.from("mail_out_tbl").update(rec).eq("id",did).select().single() : await sb.from("mail_out_tbl").insert(rec).select().single();
-      if(r.error) throw r.error; const id = r.data.id; setDid(id);
-      let row = r.data; for(let i=0;i<40 && !["sent","failed","bounced"].includes(row.status);i++){ await new Promise(z=>setTimeout(z,1500)); const q = await sb.from("mail_out_tbl").select("*").eq("id",id).maybeSingle(); if(q.data) row = q.data; }
-      if(row.status==="sent"){ try{ await logAudit("INSERT","mail_out_tbl",String(id),"Mail sent from "+f.box+" to "+f.to+": "+f.subject, me, null, null); }catch(e){} appToast("Sent from "+f.box); setDirty(false); mailBump();
-        try{ onSent && await onSent(row); }catch(e){ appMsgBox("The mail went, but the step could not be ticked: "+(e.message||e)); }
-        onClose && onClose(); return; }
-      if(row.status==="failed"){ setErr("Not sent: "+(row.error||"")+(/refused access|permission|unauthorized_client/i.test(row.error||"") ? "\n\nThe Google send permission is not in place yet — a Super Admin does the one-time step in ✉ Mail › 📮 Mailboxes." : "")); }
-      else setErr("Still sending… It is in ✉ Mail › 📤 Sent / 📝 Drafts — check there in a minute (it goes on its own)."); }
+      const parts = mail3Parts(atts.map(a=>({ ...a, size:sizeOf(a) }))); const N = parts.length; const grp = "g"+Date.now().toString(36)+Math.random().toString(36).slice(2,6);
+      if(did){ try{ await sb.from("mail_out_tbl").delete().eq("id",did).eq("status","draft"); }catch(e){} }
+      const ids = [];
+      for(let i=0;i<N;i++){ const pt = N>1 ? " (Part "+(i+1)+" of "+N+")" : "";
+        const rec = { ...baseRec("queued"), subject:f.subject.trim()+pt, body_text:(f.body||"")+(N>1 ? "\n\n(Part "+(i+1)+" of "+N+" — the files are split over "+N+" mails because of their size.)" : "")+(sig ? "\n\n"+sig : ""),
+          attachments:parts[i], step:{ ...(step||{}), group:grp, part:i+1, of:N, copy_name:((step&&step.copy_name)||f.subject.trim())+pt }, from_name:me, created_by:me, created_post:mailMyPosts(user)[0]||null };
+        const r = await sb.from("mail_out_tbl").insert(rec).select("id").single(); if(r.error) throw r.error; ids.push(r.data.id); }
+      setOuts(ids); setDid(null);
+      await finish(await waitAll(ids), me); }
     catch(e){ setErr(/mail_out_tbl|schema cache/i.test(String(e.message))?"Run "+MAIL3_SQL+" first.":String(e.message||e)); }
     setBusy(""); };
-  const close = async()=>{ if(dirty && (f.body||f.to||atts.length) && !(await appConfirmBox("Close without sending? (Save draft keeps it.)"))) return; onClose && onClose(); };
+  const close = async()=>{ if(outs){ onClose && onClose(); return; } if(dirty && (f.body||f.to||atts.length) && !(await appConfirmBox("Close without sending? (Save draft keeps it.)"))) return; onClose && onClose(); };
   const fl = { display:"flex", alignItems:"center", gap:8, borderBottom:"1px solid #f1f1f1", margin:"0 16px", minHeight:36, fontSize:14, color:"#444" };
   const inp = { border:"none", outline:"none", font:"inherit", flex:1, background:"transparent", color:"#1f1f1f" };
-  return h("div",{"data-testid":"mail-compose","data-nodirty":"1",style:{position:"fixed",right:24,bottom:0,width:min?320:600,maxWidth:"96vw",height:min?44:"min(640px, 92vh)",background:"#fff",borderRadius:"12px 12px 0 0",boxShadow:"0 8px 10px 1px rgba(0,0,0,.14),0 3px 14px 2px rgba(0,0,0,.12),0 5px 5px -3px rgba(0,0,0,.2)",display:"flex",flexDirection:"column",zIndex:1400,fontFamily:MAIL3_FONT}},
+  return h("div",{"data-testid":"mail-compose","data-nodirty":"1",style:{position:"fixed",right:24,bottom:0,width:min?320:600,maxWidth:"96vw",height:min?44:"min(660px, 92vh)",background:"#fff",borderRadius:"12px 12px 0 0",boxShadow:"0 8px 10px 1px rgba(0,0,0,.14),0 3px 14px 2px rgba(0,0,0,.12),0 5px 5px -3px rgba(0,0,0,.2)",display:"flex",flexDirection:"column",zIndex:1400,fontFamily:MAIL3_FONT}},
     h("div",{onClick:()=>setMin(!min),style:{background:"#f2f6fc",borderRadius:"12px 12px 0 0",padding:"11px 16px",fontSize:14,fontWeight:500,display:"flex",gap:10,cursor:"pointer"}},
       h("span",{style:{flex:1,whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis"}}, title || f.subject || "New message"),
       h("span",{title:min?"Open":"Minimise"},min?"▴":"▁"), h("span",{onClick:e=>{ e.stopPropagation(); close(); },title:"Close",style:{fontWeight:700}},"✕")),
     min ? null : h(React.Fragment,null,
-      cfg && !cfg.enabled ? h("div",{style:{background:"#fef7e0",color:"#7a4f00",fontSize:12.5,padding:"6px 16px"}},"Sending from the app is not switched on yet — a Super Admin does it in ✉ Mail › 📮 Mailboxes. You can still write and Save draft.") : null,
-      h("div",{style:fl}, "From", h("select",{"data-testid":"mc-from",value:f.box,onChange:e=>set("box",e.target.value),style:{...inp,flex:"none",maxWidth:300}}, !boxes.length ? h("option",{value:""},"— no mailbox for your post —") : boxes.map(b=>h("option",{key:b,value:b},b))),
+      cfg && !cfg.enabled ? h("div",{style:{background:"#fef7e0",color:"#7a4f00",fontSize:12.5,padding:"6px 16px"}},"Sending from the app is not switched on yet — a Super Admin does it in Grid setup › 📮 Mailboxes. You can still write and Save draft.") : null,
+      h("div",{style:fl}, "From", h("select",{"data-testid":"mc-from",value:f.box,disabled:!!outs,onChange:e=>set("box",e.target.value),style:{...inp,flex:"none",maxWidth:300}}, !boxes.length ? h("option",{value:""},"— no mailbox for your post —") : boxes.map(b=>h("option",{key:b,value:b},b))),
         h("span",{style:{fontSize:11,color:"#888"}},"(mailboxes your post may use)")),
-      h("div",{style:fl}, h("span",null,"To",h("span",{style:{color:"#d11"}},"*")), h("input",{"data-testid":"mc-to",value:f.to,onChange:e=>set("to",e.target.value),style:inp}), !showBcc ? h("span",{onClick:()=>setShowBcc(true),style:{cursor:"pointer",fontSize:13}},"Cc Bcc") : null),
-      showBcc || f.cc ? h("div",{style:fl},"Cc", h("input",{value:f.cc,onChange:e=>set("cc",e.target.value),style:inp})) : null,
-      showBcc ? h("div",{style:fl},"Bcc", h("input",{value:f.bcc,onChange:e=>set("bcc",e.target.value),style:inp})) : null,
-      h("div",{style:fl}, h("input",{"data-testid":"mc-subj",value:f.subject,onChange:e=>set("subject",e.target.value),placeholder:"Subject *",style:inp})),
-      h("textarea",{"data-testid":"mc-body",value:f.body,onChange:e=>set("body",e.target.value),style:{flex:1,border:"none",margin:"8px 16px",font:"inherit",fontSize:14,resize:"none",outline:"none",lineHeight:1.5,minHeight:120}}),
-      h("textarea",{value:sig,onChange:e=>{ setSig(e.target.value); setDirty(true); },rows:3,title:"Your signature — added at the end",style:{border:"none",borderTop:"1px dashed #e0e0e0",margin:"0 16px",padding:"4px 0",font:"inherit",fontSize:12.5,color:"#5e5e5e",resize:"none",outline:"none",minHeight:56}}),
-      atts.length ? h("div",{style:{display:"flex",flexWrap:"wrap",gap:6,margin:"6px 16px"}}, atts.map((a,i)=>h("span",{key:i,style:{display:"inline-flex",alignItems:"center",gap:6,background:a.doc_id && a.rev < a.latest ? "#fce8e6" : "#f1f3f4",borderRadius:14,padding:"4px 10px",fontSize:12.5}},
-        a.link ? "🔗" : "📎", a.name, a.doc_id ? (a.rev < a.latest ? h("b",{style:{color:"#a50e0e"}}," ⛔ not latest (Rev"+a.latest+" exists)") : h("span",{style:{color:"#137333"}}," ✓ latest")) : a.size ? h("span",{style:{color:"#5e5e5e"}}," "+Math.max(1,Math.round(a.size/1024))+" KB") : null,
-        h("span",{onClick:()=>{ setAtts(x=>x.filter((y,j)=>j!==i)); setDirty(true); },style:{cursor:"pointer",color:"#5e5e5e"}},"✕")))) : null,
+      h("div",{style:fl}, h("span",null,"To",h("span",{style:{color:"#d11"}},"*")), h("input",{"data-testid":"mc-to",value:f.to,disabled:!!outs,onChange:e=>set("to",e.target.value),style:inp}), !showBcc ? h("span",{onClick:()=>setShowBcc(true),style:{cursor:"pointer",fontSize:13}},"Cc Bcc") : null),
+      showBcc || f.cc ? h("div",{style:fl},"Cc", h("input",{"data-testid":"mc-cc",value:f.cc,disabled:!!outs,onChange:e=>set("cc",e.target.value),style:inp})) : null,
+      showBcc ? h("div",{style:fl},"Bcc", h("input",{value:f.bcc,disabled:!!outs,onChange:e=>set("bcc",e.target.value),style:inp})) : null,
+      h("div",{style:fl}, h("input",{"data-testid":"mc-subj",value:f.subject,disabled:!!outs,onChange:e=>set("subject",e.target.value),placeholder:"Subject *",style:inp})),
+      h("textarea",{"data-testid":"mc-body",value:f.body,disabled:!!outs,onChange:e=>set("body",e.target.value),style:{flex:1,border:"none",margin:"8px 16px",font:"inherit",fontSize:14,resize:"none",outline:"none",lineHeight:1.5,minHeight:110}}),
+      h("textarea",{value:sig,disabled:!!outs,onChange:e=>{ setSig(e.target.value); setDirty(true); },rows:3,title:"Your signature — added at the end",style:{border:"none",borderTop:"1px dashed #e0e0e0",margin:"0 16px",padding:"4px 0",font:"inherit",fontSize:12.5,color:"#5e5e5e",resize:"none",outline:"none",minHeight:56}}),
+      atts.length ? h("div",{"data-testid":"mc-atts",style:{display:"flex",flexWrap:"wrap",gap:6,margin:"6px 16px"}}, atts.map((a,i)=>h("span",{key:i,style:{display:"inline-flex",alignItems:"center",gap:6,background:"#f1f3f4",borderRadius:14,padding:"4px 10px",fontSize:12.5}},
+        "📎", a.name, a.doc_id ? h("span",{style:{color:"#137333"}}," ✓ latest") : null, sizeOf(a) ? h("span",{style:{color:"#5e5e5e"}}," "+(sizeOf(a)>=1048576 ? (sizeOf(a)/1048576).toFixed(1)+" MB" : Math.max(1,Math.round(sizeOf(a)/1024))+" KB")) : null,
+        outs ? null : h("span",{onClick:()=>{ setAtts(x=>x.filter((y,j)=>j!==i)); setDirty(true); },style:{cursor:"pointer",color:"#5e5e5e"}},"✕"))),
+        h("span",{"data-testid":"mc-total",style:{fontSize:11.5,color:nParts>1?"#b06000":"#5e5e5e",alignSelf:"center"}}, (total/1048576).toFixed(1)+" MB"+(nParts>1 ? " — goes as "+nParts+" mails (Part 1 of "+nParts+" …), up to 18 MB each" : ""))) : null,
       doc ? h("div",{style:{margin:"4px 16px",border:"1px solid #dadce0",borderRadius:8,maxHeight:180,overflow:"auto",fontSize:12.5}},
-        h("div",{style:{padding:"6px 10px",background:"#f8f9fa",display:"flex"}}, h("b",{style:{flex:1}},"Documents of "+doc.cn), h("span",{onClick:()=>setDoc(null),style:{cursor:"pointer"}},"✕")),
+        h("div",{style:{padding:"6px 10px",background:"#f8f9fa",display:"flex"}}, h("b",{style:{flex:1}},"Documents of "+doc.cn+" — the file itself is attached"), h("span",{onClick:()=>setDoc(null),style:{cursor:"pointer"}},"✕")),
         !doc.docs.length ? h("div",{style:{padding:10,color:"#666"}},"No documents with a file on "+doc.cn+".") : doc.docs.map(d=>h("div",{key:d.id,style:{padding:"4px 10px",borderTop:"1px solid #f1f1f1"}},
-          h("b",null,d.doc_number), " ", d.doc_name||"", " ", d.revs.map((r,i)=>h("button",{key:r.id,onClick:()=>pickDoc(d,r),title:i===0?"Latest revision":"An older revision — the app will not send it",style:{...btnSmall,fontSize:11,padding:"1px 7px",marginLeft:4,...(i===0?{borderColor:"#137333",color:"#137333"}:{color:"#999"})}},"Rev"+r.rev_number+(i===0?" ✓":"")))))) : null,
-      err ? h("div",{"data-testid":"mc-err",style:{margin:"4px 16px",background:"#fce8e6",color:"#a50e0e",borderRadius:8,padding:"7px 10px",fontSize:12.5,whiteSpace:"pre-wrap"}},err) : null,
+          h("b",null,d.doc_number), " ", d.doc_name||"", " ", d.revs.map((r,i)=>h("button",{key:r.id,disabled:!!busy,onClick:()=>pickDoc(d,r),title:i===0?"Latest revision":"An older revision — the app will not send it",style:{...btnSmall,fontSize:11,padding:"1px 7px",marginLeft:4,...(i===0?{borderColor:"#137333",color:"#137333"}:{color:"#999"})}}, busy==="doc"+d.id && i===0 ? "Fetching…" : "Rev"+r.rev_number+" "+r.direction+(i===0?" ✓":"")))))) : null,
+      err ? h("div",{"data-testid":"mc-err",style:{margin:"4px 16px",background:"#fce8e6",color:"#a50e0e",borderRadius:8,padding:"7px 10px",fontSize:12.5,whiteSpace:"pre-wrap",maxHeight:130,overflow:"auto"}},err) : null,
       h("div",{style:{display:"flex",alignItems:"center",gap:12,padding:"10px 16px"}},
-        h("button",{"data-testid":"mc-send",disabled:!!busy,onClick:send,style:{background:"#0b57d0",color:"#fff",borderRadius:18,padding:"9px 24px",fontWeight:500,border:"none",fontSize:14,cursor:"pointer",fontFamily:MAIL3_FONT,opacity:busy?0.7:1}}, busy==="send"?"Sending…":"Send"),
-        h("label",{title:"Attach files from this computer",style:{cursor:"pointer",fontSize:13}},"📎 Computer", h("input",{type:"file",multiple:true,"data-nodirty":"1",style:{display:"none"},onChange:e=>{ addFiles(e.target.files); e.target.value=""; }})),
-        h("span",{onClick:openDocs,title:"A document from Document Control (latest revision only)",style:{cursor:"pointer",fontSize:13}}, busy==="docs"?"…":"📄 Document Control"),
-        h("span",{onClick:addLink,title:"Put a Drive link in the mail",style:{cursor:"pointer",fontSize:13}},"🔗 Link"),
+        h("button",{"data-testid":"mc-send",disabled:!!busy,onClick:send,style:{background:"#0b57d0",color:"#fff",borderRadius:18,padding:"9px 24px",fontWeight:500,border:"none",fontSize:14,cursor:"pointer",fontFamily:MAIL3_FONT,opacity:busy?0.7:1}}, busy==="send"?"Sending…":outs?"Send again / check":"Send"),
+        outs ? null : h("label",{title:"Attach files from this computer (each up to 18 MB)",style:{cursor:"pointer",fontSize:13}}, busy==="files"?"Attaching…":"📎 Computer", h("input",{type:"file",multiple:true,"data-nodirty":"1",style:{display:"none"},onChange:e=>{ addFiles(e.target.files); e.target.value=""; }})),
+        outs ? null : h("span",{onClick:openDocs,title:"A document from Document Control — its file is attached (latest revision only)",style:{cursor:"pointer",fontSize:13}}, busy==="docs"?"…":"📄 Document Control"),
         h("span",{style:{flex:1}}), step && step.label ? h("span",{style:{fontSize:11.5,color:"#5e5e5e"}},"On send: "+step.label) : null,
-        h("button",{disabled:!!busy,onClick:saveDraft,style:{...btnSmall,borderRadius:16}}, busy==="draft"?"Saving…":"Save draft"))));
+        outs ? null : h("button",{disabled:!!busy,onClick:saveDraft,style:{...btnSmall,borderRadius:16}}, busy==="draft"?"Saving…":"Save draft"))));
 }
 // reply / reply all / forward a mail of mail_tbl
 function mail3ReplyOpts(user, m, mode, thread){
@@ -81293,7 +81412,7 @@ function mail3ReplyOpts(user, m, mode, thread){
   const quote = "\n\n\nOn "+fmtDMYTime(m.received_at)+", "+(m.from_name||m.from_addr||"")+" <"+(m.from_addr||"")+"> wrote:\n"+String(m.body_text||m.snippet||"").split("\n").map(l=>"> "+l).join("\n").slice(0,20000);
   if(mode==="forward") return { user, box, to:"", subject:/^fwd?:/i.test(m.subject||"") ? m.subject : "Fwd: "+(m.subject||""), replyTo:m.id, mode, contract:m.contract_number||m.quote_number||null,
     body:"\n\n---------- Forwarded message ---------\nFrom: "+(m.from_name||"")+" <"+(m.from_addr||"")+">\nDate: "+fmtDMYTime(m.received_at)+"\nSubject: "+(m.subject||"")+"\nTo: "+(m.to_addrs||"")+"\n\n"+String(m.body_text||m.snippet||"").slice(0,30000),
-    attachments:(m.attachments||[]).filter(a=>a.drive_url).map(a=>({ name:a.name, link:a.drive_url })) };
+    attachments:(()=>{ const gb = Object.keys(m.gmail_ids||{})[0]; const gid = gb ? m.gmail_ids[gb] : null; return gid ? (m.attachments||[]).filter(a=>a && a.name).map(a=>({ name:a.name, mime:a.mime||"", size:Number(a.size)||0, gmail:{ box:gb, gid } })) : []; })() };   // 2026-12-20T13:00:00Z: the real files, from Gmail
   const to = m.direction==="out" ? (m.to_addrs||"") : (m.from_addr||"");
   const cc = mode==="reply_all" ? [...others(m.to_addrs), ...others(m.cc_addrs)].filter(a=>a.toLowerCase()!==String(to).toLowerCase()).join(", ") : "";
   return { user, box, to, cc, subject:re(m.subject), body:quote, replyTo:m.id, mode, contract:m.contract_number||m.quote_number||null }; }
@@ -112621,7 +112740,7 @@ function InvoiceEditor({ user, me, P, invoiceId, onClose, onChanged }){
     else { acts.push(h("button",{key:"pb","data-testid":"g-partb",onClick:()=>setGstDlg({ kind:"partb", veh:inv.vehicle_no||"", from_place:"", from_state:inv.snap_state_code||"33", reason:"FIRST_TIME", remark:"" }),style:btnSecondary},"Update vehicle (Part B)"));
       acts.push(h("button",{key:"ec","data-testid":"g-ewbcancel",onClick:()=>setGstDlg({ kind:"ewbcancel", rsn:"DATA_ENTRY_MISTAKE", remark:"", code:"" }),style:btnDanger},"Cancel e-way bill")); }
     acts.push(h("button",{key:"em","data-testid":"g-ewbmanual",onClick:()=>setGstDlg({ kind:"ewbmanual", eway_no:inv.eway_no||"", eway_date:inv.eway_date?String(inv.eway_date).slice(0,10):"", veh:inv.vehicle_no||"", reason:"", code:"" }),style:btnSecondary},"Enter e-way bill by hand")); }
-  if(inv.status==="Issued") acts.push(h(BillSentButton,{ key:"snt", kind:"invoice", row:inv, user, onDone:load }));   // 212
+  if(inv.status==="Issued") acts.push(h(BillSentButton,{ key:"snt", kind:"invoice", row:inv, user, onDone:load, makePdf:()=>invPdf({ ...inv }, lines.map(l=>({...l,unit_price:Number(l.unit_price)}))) }));   // 212; 2026-12-20T13:00:00Z makePdf
   acts.push(h("button",{key:"p",onClick:()=>billAllowPdf([inv.invoice_no]) && invPdf({ ...inv, ...(editable?calc:{}) }, editable?calcLines:lines.map(l=>({...l,unit_price:Number(l.unit_price)}))).catch(e=>alert("PDF: "+e.message)),style:btnSecondary},"Invoice PDF (3 copies)"));
   return h("div",{style:{padding:"12px 18px",maxWidth:1150}},
     h("div",{style:{display:"flex",alignItems:"center",gap:10,flexWrap:"wrap"}},
@@ -112942,9 +113061,9 @@ async function billSweepOnce(user){
 }
 
 // ---------- Mark as sent (PI and tax invoice) ----------
-function BillSentButton({ kind, row, user, onDone }){
+function BillSentButton({ kind, row, user, onDone, makePdf }){
   const [open,setOpen] = useState(false);
-  const [f,setF] = useState({ on:toISODate(new Date()), via:"Email", to:"", link:"", note:"" });
+  const [f,setF] = useState({ on:toISODate(new Date()), via:"Email", to:"", link:"", note:"" }); const F = f;
   const [err,setErr] = useState(""); const [busy,setBusy] = useState(false);
   if(!row) return null;
   const no = kind==="proforma" ? row.pi_no : row.invoice_no;
@@ -112969,14 +113088,15 @@ function BillSentButton({ kind, row, user, onDone }){
           try{ stepRefresh(user); }catch(e){} appToast("Backup link saved"); onDone && onDone(); },style:{...btnSmall,fontSize:11,background:"#fff4d6",borderColor:"#f0d27a",color:"#7a5a00"}},"⚠ Add backup link") : null,
       h("button",{onClick:undo,style:{...btnSmall,fontSize:11}},"Undo sent"));
   }
-  const save = async()=>{
+  const save = async(ov)=>{   // 2026-12-20T13:00:00Z: ov = sent from the app mail (no link to paste: the Drive copy is made by the mail)
+    const fm = !!(ov && ov.fromMail); const f = fm ? ov : F;
     setErr("");
     if(!f.on){ setErr("Enter the date it was sent."); return; }
     if(!String(f.to).trim()){ setErr("Enter who it was sent to."); return; }
-    const c = checkDocumentLink(f.link); if(c.block){ setErr(c.message); return; }
-    if(!driveLinkOk(f.link)){ setErr("The link must be the Drive copy of the "+(kind==="proforma"?"PI":"e-invoice")+" PDF."); return; }
+    if(!fm){ const c = checkDocumentLink(f.link); if(c.block){ setErr(c.message); return; } }
+    if(!fm && !driveLinkOk(f.link)){ setErr("The link must be the Drive copy of the "+(kind==="proforma"?"PI":"e-invoice")+" PDF."); return; }
     setBusy(true);
-    const patch = { sent_at:new Date(f.on+"T12:00:00").toISOString(), sent_by:user?.username||"unknown", sent_via:f.via, sent_to:String(f.to).trim(), sent_link:String(f.link).trim(), sent_note:String(f.note||"").trim()||null };
+    const patch = { sent_at:new Date(f.on+"T12:00:00").toISOString(), sent_by:user?.username||"unknown", sent_via:f.via, sent_to:String(f.to).trim(), sent_link:String(f.link||"").trim()||null, sent_note:String(f.note||"").trim()||null };
     const { error } = await sb.from(kind==="proforma"?"proforma_tbl":"invoice_tbl").update(patch).eq("id",row.id);
     if(error){ setBusy(false); setErr(/sent_/.test(error.message||"") ? "Run structure_invoice_pi_register_2026-10-20.sql first." : "Could not save: "+error.message); return; }
     const note = "Sent "+fmtDMY(f.on)+" by "+f.via+" to "+patch.sent_to;
@@ -113000,6 +113120,14 @@ function BillSentButton({ kind, row, user, onDone }){
     try{ stepRefresh(user); }catch(e){}
     setBusy(false); setOpen(false); appToast(no+" marked as sent"); onDone && onDone();
   };
+  // 2026-12-20T13:00:00Z: ✉ Send by mail — the PDF goes attached; the PI / invoice is marked sent when the mail goes
+  const sendMail = async()=>{ setErr(""); const wd = kind==="proforma" ? "Proforma invoice" : "Tax invoice";
+    const ok = await mail3StepMail(user, { contract:row.contract_number, customer:row.customer_name, makePdf:makePdf||null,
+      subject:wd+" "+no+" — contract "+(row.contract_number||"")+" — "+(APP_SETTINGS.companyName||COMPANY_NAME||""),
+      body:"Dear Sir / Madam,\n\nPlease find attached our "+wd.toLowerCase()+" "+no+(row.contract_number?" for our contract "+row.contract_number:"")+".\nKindly arrange the payment as per the terms.",
+      title:"Send "+no, copyName:wd+" "+no, step:{ kind, no, needAtt:"the "+(kind==="proforma"?"PI":"invoice")+" PDF", label:no+" marked sent" },
+      onSent:async(m)=>{ await save({ fromMail:true, on:toISODate(new Date()), via:"Email", to:m.to_addrs, link:m.drive_folder||"", note:"Sent from the app mail ("+((m.parts||[]).length>1?(m.parts.length+" parts"):"1 mail")+")" }); } });
+    if(ok) setOpen(false); };
   const fl = (l,c)=> h("label",{style:{display:"grid",gridTemplateColumns:"120px 1fr",gap:8,alignItems:"center",fontSize:12.5,marginBottom:6}}, h("span",{style:{color:colors.muted}},l), c);
   return h(React.Fragment,null,
     h("button",{onClick:()=>setOpen(true),style:{...btnPrimary,background:"#2a6db0",borderColor:"#2a6db0"},"data-t":"bill-sent"},"Mark as sent"),
@@ -113015,7 +113143,8 @@ function BillSentButton({ kind, row, user, onDone }){
         err ? h("div",{style:{color:colors.danger,fontSize:12.5,margin:"4px 0 8px"}},err) : null,
         h("div",{style:{display:"flex",justifyContent:"flex-end",gap:8,marginTop:6}},
           h("button",{onClick:()=>setOpen(false),style:btnSecondary},"Cancel"),
-          h("button",{onClick:save,disabled:busy,style:btnPrimary,"data-t":"bill-sent-save"},busy?"Saving…":"Mark as sent")))) : null);
+          h("button",{"data-t":"bill-send-mail",disabled:busy,onClick:sendMail,title:"Sends the "+(kind==="proforma"?"PI":"invoice")+" PDF from the app; it is marked sent (with a Drive copy) when the mail goes",style:{...btnPrimary,background:"#0b57d0",borderColor:"#0b57d0"}},"✉ Send by mail from the app"),
+          h("button",{onClick:()=>save(),disabled:busy,style:btnPrimary,"data-t":"bill-sent-save"},busy?"Saving…":"Mark as sent")))) : null);
 }
 
 // ---------- badges on the Order Acceptance ----------
@@ -113981,7 +114110,7 @@ function ProformaEditor({ user, me, P, piId, onClose, onChanged, onOpen }){
     acts.push(h("button",{key:"d",onClick:del,style:btnDanger,"data-t":"pi-delete"},"Delete draft")); }
   if(pi.status==="Issued" && canAcc){ acts.push(h("button",{key:"r",onClick:revise,disabled:busy,style:btnSecondary,"data-t":"pi-revise"},"Revise (Rev "+((Number(pi.rev)||0)+1)+")"));
     acts.push(h("button",{key:"c",onClick:()=>setCancelDlg(true),style:btnDanger,"data-t":"pi-cancel"},"Cancel PI")); }
-  if(pi.status==="Issued") acts.push(h(BillSentButton,{ key:"snt", kind:"proforma", row:pi, user, onDone:load }));   // 212
+  if(pi.status==="Issued") acts.push(h(BillSentButton,{ key:"snt", kind:"proforma", row:pi, user, onDone:load, makePdf:()=>invPdf(pdfIn, lines.filter(l=>Number(l.qty)>0).map(l=>({...l,qty:Number(l.qty),unit_price:Number(l.unit_price)}))) }));   // 212; 2026-12-20T13:00:00Z makePdf
   const pdfIn = { ...pi, ...(editable?calc:{}), _pi:true, invoice_no:piLabel(pi), invoice_date:pi.pi_date, advance_amount: editable ? adv : pi.advance_amount,
     ...(editable && msOn ? { ms_kind: claim ? claim.kind : null, ms_label: msLabel, ms_less: claim ? [ ...claim.less, ...(claim.incl||[]) ] : null } : {}) };
   acts.push(h("button",{key:"p",onClick:()=>billAllowPdf([pi.pi_no, pi.contract_number]) && invPdf(pdfIn, (editable?calcLines:lines.filter(l=>Number(l.qty)>0).map(l=>({...l,qty:Number(l.qty),unit_price:Number(l.unit_price)})))).catch(e=>alert("PDF: "+e.message)),style:btnSecondary,"data-t":"pi-pdf"},"Proforma PDF"));
