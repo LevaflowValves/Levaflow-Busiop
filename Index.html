@@ -82,7 +82,7 @@ td:hover > .hoverPeekPop { display:block; }
 // sessionStorage guard prevents a reload loop if version.txt is ever
 // missing, unreachable, or the network is offline.
 (function(){
-  var APP_BUILD_VERSION = "2026-12-28T03:00:00Z";
+  var APP_BUILD_VERSION = "2026-12-28T04:00:00Z";
   // Published so the app can read it — issue reports record the build they
   // were raised on, which answers a good share of them outright. ONE source:
   // declaring a second copy in the app script would drift on the first build
@@ -10318,6 +10318,45 @@ const PL_CODE_MEANING = {
   op:{"PNA-DIA":"Pneumatic diaphragm","PNA-CYL":"Pneumatic cylinder",CAP:"Cap top",GO:"Gear operated",HW:"Handwheel",LO:"Lever",NA:"Self-acting","PNA-DA":"Pneumatic, double acting","PNA-SA":"Pneumatic, single acting",PNA:"Pneumatic",ELA:"Electric actuator"}
 };
 function plMeaning(part, code){ const m = PL_CODE_MEANING[part] && PL_CODE_MEANING[part][code]; return m || code || ""; }
+// 2026-12-28T04:00:00Z PRICE LIST CODES. Add a price offers every way to operate a valve the app knows, not only those the item already uses.
+// A code that is nowhere in the app is asked for through Request master (Technical Head post); once given as "CODE — meaning" it is
+// read back from the finished request, so it is kept in one place only.
+const PL_REQ_AREA = "Price List";
+const PL_OP_ONLY_IF_USED = ["NA","PNA"];   // self-acting and the old general pneumatic code: only where an item has them already
+const PL_ASK_PARTS = [...PL_PARTS.filter(p=>p.part!=="size"), {part:"ending", name:"Model ending"}];
+let PL_REQ_CODES = [];   // [{ part, item, code, text }]
+function plReqParse(val){ const m = String(val||"").trim().match(/^([A-Z0-9]{1,8}(?:-[A-Z0-9]{1,6})?)\s*(?:—|–|\s-\s)\s*(\S.*)$/); return m ? { code:m[1], text:m[2].trim() } : null; }
+function plReqCheck(part, val){   // "" when fine, else what to type
+  const p = plReqParse(val); if(!p) return "Type the code in capitals, then a dash, then what it means. Example: EHA — Electro-hydraulic actuator";
+  const now = (PL_CODE_MEANING[part]||{})[p.code];
+  if(now && plNorm(now)!==plNorm(p.text)) return "“"+p.code+"” is already used and means “"+now+"”. If that is what is wanted, pick it from the codes already in use; if not, give another code.";
+  return ""; }
+async function plReqCodesLoad(){
+  try{ const { data, error } = await sb.from("master_req_tbl").select("resolved_value,target").eq("status","done").eq("area",PL_REQ_AREA);
+    if(!error){ PL_REQ_CODES = (data||[]).map(r=>{ const pl = r.target && r.target.pl, p = plReqParse(r.resolved_value); return pl && pl.part && p ? { part:pl.part, item:pl.item||"", ...p } : null; }).filter(Boolean);
+      PL_REQ_CODES.forEach(c=>{ const m = PL_CODE_MEANING[c.part] = PL_CODE_MEANING[c.part]||{}; if(!m[c.code]) m[c.code] = c.text; if(c.part==="op" && !DS_OP_CODE[c.code]) DS_OP_CODE[c.code] = c.text; }); } }catch(e){}
+  return PL_REQ_CODES; }
+// the codes to offer beyond those the item already uses
+function plMoreCodes(part, item, used){
+  const more = PL_REQ_CODES.filter(c=>c.part===part && (part==="op" || norm(c.item)===norm(item))).map(c=>c.code);
+  if(part==="op") Object.keys(PL_CODE_MEANING.op).forEach(c=>{ if(!PL_OP_ONLY_IF_USED.includes(c)) more.push(c); });
+  return Array.from(new Set(more)).filter(c=>!used.includes(c)).sort((a,b)=>plMeaning(part,a).localeCompare(plMeaning(part,b))); }
+// The nearest model already priced: same body, then as many of the other answers as possible.
+const PL_NEAR = [["constr",6],["trim",5],["seat",5],["size",4],["op",3],["rating",2],["end",2]];
+function plNearest(rows, v){ let best = null, top = -1;
+  (rows||[]).forEach(r=>{ if(r.body!==v.body) return; let n = 0; PL_NEAR.forEach(([p,w])=>{ if(plNorm(r[PL_PART_COL[p]])===plNorm(v[p])) n += w; }); if(n>top){ top = n; best = r; } });
+  return best; }
+const PL_OP_WORDS = { LO:"lever operated", HW:"handwheel operated", GO:"gear operated", "PNA-DA":"pneumatic double acting actuator operated", "PNA-SA":"pneumatic single acting actuator operated", "PNA-DIA":"pneumatic diaphragm operated", "PNA-CYL":"pneumatic cylinder operated", ELA:"electric actuator operated" };
+const PL_OP_RE = /\b(?:pneumatic(?:ally)?(?:\s+(?:double|single)\s+acting)?(?:\s+(?:actuator|diaphragm|cylinder))?|electric(?:al)?\s+actuator|gear(?:\s*box)?|lever|hand\s*wheel)\s+operated\b/i;
+// A new model's description, from the nearest one: size and operation are put right by the app; the rest that differs is named for the user.
+function plDescFrom(r, v){
+  let d = String(r.description||""); const left = [];
+  PL_PARTS.forEach(p=>{ if(plNorm(r[p.col])===plNorm(v[p.part])) return;
+    if(p.part==="size" && /\b\d+\s*NB\b/i.test(d)){ d = d.replace(/\b\d+\s*NB\b/i, v.size); return; }
+    if(p.part==="op"){ const w = PL_OP_WORDS[v.op]; if(w && PL_OP_RE.test(d)){ d = d.replace(PL_OP_RE, w); return; } }
+    left.push(p.name); });
+  return { text:d, left }; }
+const PL_OP_LABEL = /^(operation|operator|operated by|actuation|mode of operation)$/i;
 function plOptionText(part, code){ const m = plMeaning(part, code); return part==="size" || !m || m===code ? code : code+" — "+m; }
 // Question template + item wording + item families + vendor statuses, each
 // optional: a missing table just means "no questions" / "no status".
@@ -10332,7 +10371,7 @@ async function loadValveFinderSetup(){
     safe(sb.from("pricelist_extra_tbl").select("*").eq("active",true).order("sort_order")),
     safe(sb.from("pricelist_extra_rate_tbl").select("*")),
   ]);
-  out.questions = qs; out.labels = ls;
+  out.questions = qs; out.labels = ls; await plReqCodesLoad();   // 2026-12-28T04:00:00Z
   out.extras = exs.map(e=>({...e, rates: exr.filter(r=>r.extra_key===e.extra_key)}));
   its.forEach(r=>{ if(r.item && r.family) out.families[normalizeItemName(r.item)] = r.family; });
   vs.forEach(v=>{ if(v.vendor_name) out.vendors.set(norm(v.vendor_name), v); });
@@ -10901,7 +10940,9 @@ function AddPricePanel({ user, existing, onSaved, onClose }){
   const [vAdd,setVAdd]=useState(false); useEffect(()=>{ vendorRights(user).then(r=>setVAdd(!!r.add)); },[user && user.username]);   // only vendor-right holders may add a vendor here
   const [f,setF]=useState({vendor:"",vendor_ref:"",pricelist_no:"",wef:"",list_price:"",uplift_pct:"0",description:"",note:""});
   const [mats,setMats]=useState({}); const [busy,setBusy]=useState(false); const [msg,setMsg]=useState("");
+  const [reqN,setReqN]=useState(0); const [askPart,setAskPart]=useState("");   // 2026-12-28T04:00:00Z: codes given on request; the question to ask about
   useEffect(()=>{
+    plReqCodesLoad().then(()=>setReqN(n=>n+1));
     fetchAll("size_tbl","size").then(d=>setSizes(Array.from(new Set(d.map(r=>String(r.size||"").replace(/\s+/g,"").toUpperCase()).filter(x=>/^\d+NB$/.test(x)))).sort(naturalCompare)),()=>{});
     sb.from("vendor_tbl").select("vendor_name,approval_status").eq("is_archived",false).order("vendor_name").then(({data})=>setVendors(data||[]),()=>{});
   },[]);
@@ -10917,15 +10958,19 @@ function AddPricePanel({ user, existing, onSaved, onClose }){
   const vendorName = f.vendor==="__new" ? newV.trim() : f.vendor;
   const sameModel = code ? live.filter(r=>r.model_code===code) : [];
   const mineOld = sameModel.find(r=>norm(r.vendor)===norm(vendorName));
-  const similar = useMemo(()=> code ? (sameModel[0] || rowsOf.find(r=>r.body===v.body && r.trim===v.trim && r.seat===v.seat) || rowsOf.find(r=>r.body===v.body) || null) : null, [code, v, rowsOf]);
+  const similar = useMemo(()=> code ? (sameModel[0] || plNearest(rowsOf, v)) : null, [code, v, rowsOf]);
+  const auto = useMemo(()=> similar ? plDescFrom(similar, v) : { text:"", left:[] }, [similar, v]);   // 2026-12-28T04:00:00Z
   const matLabels = useMemo(()=>{ const s=new Set(); rowsOf.forEach(r=>Object.keys(r.attrs||{}).forEach(k=>s.add(k))); return PRICELIST_MATERIAL_LABELS.filter(l=>s.has(l)).concat(Array.from(s).filter(k=>!PRICELIST_MATERIAL_LABELS.includes(k)).sort()); },[rowsOf]);
   useEffect(()=>{ // materials and description start from the same or a similar model
     if(!similar) return;
-    setMats(m=>{ const n={}; matLabels.forEach(l=>{ n[l] = (similar.attrs||{})[l] || ""; }); return n; });
-    setF(x=>({...x, description: x.description && x.description!==x.__auto ? x.description : (similar.description||""), __auto: similar.description||""}));
-  },[similar && similar.model_code, item]);
+    setMats(m=>{ const n={}; matLabels.forEach(l=>{ n[l] = (similar.attrs||{})[l] || ""; if(n[l] && PL_OP_LABEL.test(l) && similar.operator!==v.op) n[l] = plMeaning("op",v.op); }); return n; });
+  },[similar && similar.model_code, item, v.op]);
+  useEffect(()=>{ if(!similar) return;
+    setF(x=>({...x, description: x.description && x.description!==x.__auto ? x.description : auto.text, __auto: auto.text}));
+  },[auto.text, similar && similar.model_code, item]);
   const lp = Number(f.list_price), up = Number(f.uplift_pct)||0;
   const cost = lp>0 ? Math.round(lp*(1+up/100)*100)/100 : null;
+  const usedHere = p => allowed(p).slice().sort((a,b)=>plOptionText(p.part,a).localeCompare(plOptionText(p.part,b)));
   const sel = (label, key, opts, text)=>h("div",{style:{display:"grid",gridTemplateColumns:"minmax(120px,190px) 1fr",gap:10,alignItems:"center"}},
     h("label",{htmlFor:"ap-"+key,style:{fontSize:13}},label),
     h("select",{id:"ap-"+key,value:v[key]||"",onChange:e=>setV(x=>({...x,[key]:e.target.value})),style:{...inputStyle,padding:"7px 9px"}},
@@ -10934,7 +10979,7 @@ function AddPricePanel({ user, existing, onSaved, onClose }){
     h("label",{htmlFor:"ap-f-"+key,style:{fontSize:13}},label),
     h("input",{id:"ap-f-"+key,value:f[key],onChange:e=>setF(x=>({...x,[key]:e.target.value})),style:{...inputStyle,padding:"7px 9px"},...(extra||{})}));
   const save = async()=>{
-    const miss = [!code&&"every question", !vendorName&&"the vendor", !(lp>0)&&"a list price above 0", !String(f.description||"").trim()&&"a description"].filter(Boolean);
+    const miss = [...(!v.size?["Size"]:[]), ...parts.filter(p=>!v[p.part]).map(p=>p.name), !vendorName&&"the vendor", !(lp>0)&&"a list price above 0", !String(f.description||"").trim()&&"a description"].filter(Boolean);
     if(miss.length){ setMsg("Fill in "+miss.join(", ")+"."); return; }
     setBusy(true); setMsg("");
     try{
@@ -10961,14 +11006,22 @@ function AddPricePanel({ user, existing, onSaved, onClose }){
   };
   return h("div",{style:{border:"1px solid "+colors.border,borderRadius:8,background:"#fbfaf6",padding:"12px 16px",display:"flex",flexDirection:"column",gap:10,maxWidth:880}},
     h("div",{style:{display:"flex",justifyContent:"space-between",alignItems:"center",gap:8}},
-      h("div",null,h("b",null,"Add a price"),h("div",{style:{fontSize:11.5,color:colors.muted}},"One vendor's price for one model. Lists are strict: only codes already used for the item. A new valve type or code goes in by Excel upload.")),
+      h("div",null,h("b",null,"Add a price"),h("div",{style:{fontSize:11.5,color:colors.muted}},"One vendor's price for one model. Each list shows the codes this item already uses; Operator also shows the others the app knows. Not in the list? Ask for it below the questions. A new valve type goes in by Excel upload.")),
       h("button",{type:"button",onClick:onClose,style:btnSecondary},"Close")),
     h("div",{style:{display:"grid",gridTemplateColumns:"minmax(120px,190px) 1fr",gap:10,alignItems:"center"}},
-      h("label",{htmlFor:"ap-item",style:{fontSize:13}},"Item"),
+      h("label",{htmlFor:"ap-item",style:{fontSize:13}},"Item *"),
       h("select",{id:"ap-item",value:item,onChange:e=>setItem(e.target.value),style:{...inputStyle,padding:"7px 9px"}},items.map(i=>h("option",{key:i,value:i},i)))),
-    sel("Size","size",sizes.length?sizes:Array.from(new Set(rowsOf.map(r=>r.size))).sort(naturalCompare)),
-    parts.map(p=>h(React.Fragment,{key:p.part},sel(p.name,p.part,allowed(p),o=>plOptionText(p.part,o)))),
-    sel("Model ending (optional)","ending",endings),
+    sel("Size *","size",sizes.length?sizes:Array.from(new Set(rowsOf.map(r=>r.size))).sort(naturalCompare)),
+    parts.map(p=>{ const used = usedHere(p), more = plMoreCodes(p.part, item, used);
+      return h(React.Fragment,{key:p.part},sel(p.name+" *",p.part,used.concat(more),o=>plOptionText(p.part,o)+(used.includes(o)?"":" · first for "+item))); }),
+    sel("Model ending (optional)","ending",endings.concat(plMoreCodes("ending", item, endings)),o=>plOptionText("ending",o)),
+    h("div",{"data-testid":"ap-ask",style:{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap",background:"#fff8e6",border:"1px solid #ecd9a4",borderRadius:6,padding:"7px 10px",fontSize:12.5}},
+      h("span",null,h("b",null,"Not in the list?")," Which question:"),
+      h("select",{"aria-label":"Which question is missing a choice",value:askPart,onChange:e=>setAskPart(e.target.value),style:{...inputStyle,width:170,padding:"4px 7px",fontSize:12.5}},
+        h("option",{value:""},"Pick…"), PL_ASK_PARTS.map(p=>h("option",{key:p.part,value:p.part},p.name))),
+      askPart ? h(MreqButton,{ key:askPart+item, label:"🧾 Ask for it to be added", dirtyKey:askPart+item, spec:{ kind:"other", lockKind:true, area:PL_REQ_AREA, placeholder:"e.g. Electro-hydraulic actuator",
+        where:"Price List › Add a price — "+item+" · "+PL_ASK_PARTS.find(p=>p.part===askPart).name, target:{ pl:{ item, part:askPart } } } })
+        : h("span",{style:{color:colors.muted}},"Pick the question first, then ask for the choice you need.")),
     h("div",{style:{background:"#fff",border:"1px solid "+colors.border,borderRadius:6,padding:"8px 10px"}},
       h("div",{style:{fontSize:10.5,color:colors.muted}},"Model code (built; goes on the quote)"),
       h("div",{style:{fontFamily:"ui-monospace,Consolas,monospace",fontSize:13,wordBreak:"break-all"}},code||"— answer every question —"),
@@ -10977,16 +11030,20 @@ function AddPricePanel({ user, existing, onSaved, onClose }){
         sameModel.length ? "This model already has "+sameModel.length+" vendor price"+(sameModel.length>1?"s":"")+" ("+sameModel.map(r=>r.vendor+" ₹"+fmt2(pricelistCost(r))).join(", ")+"). Saving adds this vendor's price beside "+(sameModel.length>1?"them":"it")+"." :
         "New model: it is added to the Model master and the price list.")),
     h("div",{style:{display:"grid",gridTemplateColumns:"minmax(120px,190px) 1fr",gap:10,alignItems:"center"}},
-      h("label",{htmlFor:"ap-vendor",style:{fontSize:13}},"Vendor"),
+      h("label",{htmlFor:"ap-vendor",style:{fontSize:13}},"Vendor *"),
       h("div",{style:{display:"flex",gap:6}},
         h("select",{az:1,id:"ap-vendor",value:f.vendor,onChange:e=>setF(x=>({...x,vendor:e.target.value})),style:{...inputStyle,padding:"7px 9px"}},
           h("option",{value:""},"Pick…"), vendors.map(o=>h("option",{key:o.vendor_name,value:o.vendor_name},o.vendor_name+(o.approval_status&&o.approval_status!=="Approved"?" ("+o.approval_status+")":""))), vAdd ? h("option",{value:"__new"},"+ New vendor…") : null),
         f.vendor==="__new" && h("input",{value:newV,onChange:e=>setNewV(e.target.value),placeholder:"New vendor's name",style:{...inputStyle,padding:"7px 9px"}}))),
     inp("Vendor ref","vendor_ref",{placeholder:"Vendor's own item / catalogue no. (internal)"}),
     inp("Price list no","pricelist_no"), inp("W.e.f.","wef",{placeholder:"dd-mm-yyyy"}),
-    inp("List price (INR)","list_price",{type:"number",min:0,step:"0.01"}), inp("Uplift %","uplift_pct",{type:"number",min:0,step:"0.5"}),
+    inp("List price (INR) *","list_price",{type:"number",min:0,step:"0.01"}), inp("Uplift %","uplift_pct",{type:"number",min:0,step:"0.5"}),
     h("div",{style:{display:"grid",gridTemplateColumns:"minmax(120px,190px) 1fr",gap:10}},h("span",{style:{fontSize:13}},"Cost (INR)"),h("b",null,cost!=null?fmt2(cost):"—")),
-    inp("Description","description"), inp("Notes","note"),
+    inp("Description *","description"),
+    similar && !sameModel.length && h("div",{"data-testid":"ap-desc-note",style:{fontSize:12,background:auto.left.length?"#fff6dc":"#eaf2fb",color:auto.left.length?"#8a5a10":"#0c447c",borderRadius:6,padding:"6px 10px"}},
+      "New model: the description and materials start from "+similar.model_code+". ",
+      auto.left.length ? h("b",null,"Correct these in the description, they differ: "+auto.left.join(", ")+".") : "Read them once before you save."),
+    inp("Notes","note"),
     matLabels.length>0 && h("div",null,
       h("div",{style:{fontSize:12,fontWeight:700,margin:"4px 0"}},"Materials and specs"+(similar?" (from "+(sameModel.length?"the same model":"a similar model")+"; edit if this vendor's differ)":"")),
       h("div",{style:{display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(240px,1fr))",gap:8}},matLabels.map(l=>h("div",{key:l},h("div",{style:{fontSize:10.5,color:colors.muted}},l),
@@ -38995,6 +39052,7 @@ const MANUAL_SECTIONS = [
       {"key": "wo_draft_release", "title": "W/O release: the one check, Things to chase and the Draft W/O", "tag": "Order Status", "blocks": [{"type": "p", "text": "From 9 Dec 2026 the task cards, the W/O screens and the release itself all read the same check, so the “W/O to release” count always matches W/O Release pending."}, {"type": "h3", "text": "When the W/O can be released"}, {"type": "bullets", "items": ["The client's Code 1 or Code 2 on the GAD and the ITP (no production hold) — a hard block: no reason or code lifts it.", "Then: Order Acceptance approved, PO attached, advance received (when the delivery clock needs it), Production BOM loaded.", "Released by the Technical Head, Document Controller or VP Projects post, or a Super Admin."]}, {"type": "h3", "text": "Cards"}, {"type": "bullets", "items": ["“Release the W/O” — only when every item is ✓; due date from that day.", "Code 2 in but something missing — VP Projects gets one “Things to chase” card per contract: one line per missing item with the post that owes it. It moves to today every day until done and closes by itself.", "A missing commercial approval sounds the siren for the Accounts / Finance Director posts."]}, {"type": "h3", "text": "Draft W/O – Engineering start"}, {"type": "bullets", "items": ["Opened by the Sales Head or Technical Head post (or a Super Admin) with a reason, on the Order Acceptance or W/O Draft (Engineering start) / On Hold.", "Engineering and purchase go ahead under the usual rules; the shop floor waits — production cannot be started.", "Every PO approved meanwhile carries a hold note to the vendor. When the W/O is released the PO owner gets a “Give the green signal” card with a siren; “Green signal given…” on the PO closes it. Only the Purchase Manager post lifts a hold early, with a reason.", "It becomes the released W/O by itself once the GAD / ITP are at Code 1 / 2 and every item is ✓. The delivery clock does not change."]}]},
       {"key": "wo_release_ready_list", "title": "Releasing work orders from the Ready list", "tag": "Sales", "blocks": [{"type": "p", "text": "Once a day the Sales Head, the Technical Head and Super Admins see the orders whose Full Hold documents have all cleared but whose work order is not released. Each can be released from the list; it is the same release as on the Order Acceptance."}, {"type": "h3", "text": "Before release"}, {"type": "bullets", "items": ["✓ Hold documents cleared — or ⚠ No hold documents recorded (check the contract's documents are logged).", "✓ Order Acceptance approved — or ✖ Commercial / Technical approval pending. ✖ blocks; a Super Admin may release anyway with a reason.", "✓ PO attached — or ⚠ PO not attached (the order runs on an LOI).", "✓ / ⚠ Advance received — shown only when the delivery clock starts on the advance.", "✓ Production BOM loaded — or ⚠ not loaded: give the Drive link at release, or Not available (a card goes to the Technical Head)."]}, {"type": "h3", "text": "Releasing"}, {"type": "bullets", "items": ["Release ▸: pick Engineering started, Work order released – Code 2 (proposed) or Code 1. A reason is asked when anything is ⚠ or ✖; it is kept in the release history.", "A release into production raises the work order (contract/WO1, WO2 …) for every Sl No not already on one and flags it to every post.", "Release ticked: releases as Code 2 the ticked orders whose every item is ✓.", "If someone released the order a moment earlier, you are told who and nothing is written twice. The Order Acceptance, the Order Status board and Report by contract show the release at once."]}]},
       {"key": "typing_boxes", "title": "Drop-downs: type instead of searching with the mouse", "tag": "General", "blocks": [{"type": "p", "text": "Every drop-down in the app is a box you can type in, like a combo box in MS Access."}, {"type": "bullets", "items": ["Type the first letters. The box completes the name and the list shrinks to the matches. A word anywhere in the line is found too, such as the post of a person.", "Tab or Enter takes the highlighted line. The up and down arrows open the list and move in it. Esc puts back what was there.", "Clear the box and press Tab to leave it empty, where the field may be empty.", "A word that is not in the list is refused with a red note, and the old choice stays.", "With the mouse or on a phone: press the box to see the full list.", "Names are A to Z. Stages, months and sizes keep their own order. Lists where you pick several at once work as before."]}]},
+      {"key": "pricelist_add_price", "title": "Price List: Add a price, and what to do when a choice is not in the list", "tag": "Purchase", "blocks": [{"type": "p", "text": "Purchase › Price List › + Add a price. Answer the questions; the app builds the model code."}, {"type": "bullets", "items": ["Operator shows every way to operate a valve: lever, gear, handwheel, pneumatic, electric actuator and so on. Those this item has never used are at the bottom, marked first for the item. You can pick them.", "Not in the list? Below the questions, pick which question it is and press Ask for it to be added. It goes to the Technical Head post, due in 1 working day, and you are told when it is in the list.", "Technical Head: open the request on your board and give the code and its meaning, such as EHA — Electro-hydraulic actuator, or pick a code already in use.", "For a new model the description starts from the nearest model already priced. The app corrects the size and the operation; the yellow line names anything else you must correct.", "Fields with a red star must be filled."]}]},
       {"key": "customer_insights2", "title": "Customer Insights: years, names, our score, late payments and feedback", "tag": "Sales", "blocks": [{"type": "p", "text": "CRM → Customer Insights. Pick a letter, then a customer. If there is no business this year, the last year with business opens. Use the year buttons, or All years."}, {"type": "bullets", "items": ["Names counted here shows every way the customer's name is written on the records. A close name is marked: check it.", "Names to link (top of the screen) lists the names on orders, quotes and enquiries that match no customer. Pick the name, pick the customer, press Link. Each name is linked once.", "Our score shows our own late deliveries and the complaints. It never lowers the customer's grade.", "Deliveries compares the committed date with the despatch date. For a late order press Add reason and say whose side the delay was. A delay on the customer's side does not count against us.", "Late payments lists each bill with its due date, when it was paid and the days late. It comes from Accounts.", "Record feedback keeps what the customer said. A complaint needs a post in Who will act: a card goes to that board, due in 3 working days, and the complaint closes when the card is done.", "When the PO comes through another firm, press EPC / actual buyer on the Order Acceptance or in the Contract Register and give the name and their PO number. The order then shows under both names. Bills and payments stay with the firm that placed the PO, and the totals for all customers count the order once."]}]},
       {"key": "despatch_plan", "title": "Production schedule: the month, its values, Move and Close", "tag": "Production", "blocks": [{"type": "p", "text": "Planning → Production schedule is one screen for the month: every order of the month with its values, and the month close. The Month gateway at the top opens any month from April 2026: past months (view only), the open month, future months, Unscheduled, On hold, or all open months one below the other."}, {"type": "bullets", "items": ["Suggested is what the route cards say was produced this month. Produced this month starts from it. The Production Manager post or a Super Admin changes a figure only where it differs, writes the reason, and presses Save entries.", "A figure can be at most 10% above the route card, and never more than the PO has left. If it is refused, mark the finished steps on the route card first; the suggested value then goes up by itself.", "Move ▶ asks the month and the year. A closed month is refused. A reason is needed when the month is after the committed date. An order that has stock, production or despatch in the open month stays there until the close; its balance then goes to the chosen month.", "Expected despatch: the day the goods leave the factory gate. The Production Manager post or a Super Admin gives it. The production month follows it, a set number of days before (Rule grid). Changing a given date needs a reason.", "A colour means the same in every month. Green: despatched. Yellow: produced before that month and still in stock. Light blue: produced in that month and still in stock. Pink: part produced; it stays pink till the whole order has gone, even if a part is despatched. No colour: nothing produced yet (open month only). What was produced in the month is always in a blue box. Nobody moves an order between the groups; a figure being typed moves its order only when it is saved.", "The Total line at the bottom adds every column. If you search or press a chip, it adds only the orders you see. Not by order is the stock and the bills without an order number, so that the total agrees with Accounts. To see the orders with QC, Accounts or Stores, press the Items ready chip.", "Chips: press one to see only its orders, press again to see all. Red tells how many orders are ready or despatched but not marked as produced on the route card.", "Close (for example Close December) reads the latest figures, shows opening + produced − despatched, and posts both stocks to Accounts. The month is then view only and the balances go to the next month. Only a Super Admin reopens the last closed month. The button stays grey until the month is over and says from which day it opens (December opens on 01/01/2027).", "Press the contract number for the stages and the bottlenecks. Anyone can change a bottleneck or the employee, and add a line for another employee. A line with a clear by date goes on that employee's board, unless the job is already there; it clears by itself when the work is done.", "Cards or Table, and the page colour 🎨, are your own choice and stay on your login. The Purchase and BOM schedules have the same choice.", "Insights shows the year's orders, produced against despatched, the load ahead, stock lying in the factory, late orders, what is holding them and who has to act. Press a bar to see its orders. It is for the Super Admins and the Production Manager, Purchase Manager and VP Projects posts.", "Ready and despatched orders leave the Purchase schedule by themselves, unless something is still to be bought.", "Size: A− 110% A+ beside the logo makes everything on the screen smaller or bigger. It stays on your login.", "⛶ Full screen table, beside Excel, fills the screen with the table of that month. Headings and totals stay in view. You can change the month, press a coloured button to see one group, search, and make the text bigger or smaller there. Entries are saved as usual. Press ✕ Close or Esc to come back."]}]},
       {"key": "money_on_file", "title": "Money events: PI / invoice already on file", "tag": "Accounts", "blocks": [{"type": "p", "text": "Accounts → Reports → Money events has a tab “PI / invoice already on file”. It lists payment stages whose order already has a PI or invoice that no payment stage carries, mostly from the old books. The app does not ask for a new PI for them."}, {"type": "bullets", "items": ["Check once that the PI or invoice shown is for that payment stage. If it is not, make the PI from Billing.", "The Money events card has one line for all of them, not one line each.", "Opening or refreshing the Money events screen (Accounts post, Finance Director post or a Super Admin) brings the card up to date.", "A stage counted from the date of invoice waits for the invoice, not for the order. No PI is asked for it.", "“Confirm it happened” asks only when the order has reached that stage: delivery after despatch, MRB when the material is ready, raw material when production starts."]}]},
@@ -42470,6 +42528,7 @@ function FaqScreen(){
 // Manually maintained — a new entry is added here each time a new Index.html
 // is shipped, alongside the corresponding User Manual update. Super Admin only.
 const VERSION_HISTORY = [
+  { date:"28 Dec 2026", summary:"Built on 2026-12-28T04:00:00Z, on top of 2026-12-28T03:00:00Z. No SQL. PRICE LIST, ADD A PRICE: the Operator list now shows every way to operate a valve the app knows (Electric actuator among them), not only those the item already uses; a first use is marked. NOT IN THE LIST? a line below the questions sends the request to the Technical Head post; the code given there shows in the list by itself. The description of a new model starts from the nearest model, with the size and the operation put right, and the app names what still differs. Mandatory fields carry a red star, and Save price names the questions still open." },
   { date:"28 Dec 2026", summary:"Built on 2026-12-28T03:00:00Z, on top of 2026-12-28T02:00:00Z. SQL: structure_customer_insights2_2026-12-28.sql (both companies). CUSTOMER INSIGHTS: year buttons and All years, opening on the last year with business; one name rule for the customer page and the ranking, so spellings such as Engg and & are found and an order no longer shows under a similar name; enquiries are read again; old quotes in foreign currency carry a rupee value; a paid bill no longer shows as paid late because of a rounding difference; advance held is shown. NEW SECTIONS: names counted here, our score (never lowers the customer's grade), deliveries with whose side and the reason, late payments bill by bill, customer feedback (a complaint makes a card for the post that must act). NAMES TO LINK: orders, quotes, enquiries and invoices whose name matches no customer. EPC / ACTUAL BUYER: on the Order Acceptance and in the Contract Register, with their PO number; the order shows under both names and the totals count it once. PRODUCTION SCHEDULE: Full screen table for any month, open or closed." },
   { date:"28 Dec 2026", summary:"Built on 2026-12-28T02:00:00Z, on top of 2026-12-28T01:00:00Z. SQL: structure_wish_only_days_2027.sql (both companies). WISH ONLY DAYS: a festival on a working day can be on the holiday list without being a day off. The app wishes everyone that day, or on the Saturday if it falls on a Sunday. Pay, attendance, delivery dates, the circular and HR's year-end check ignore it. HOLIDAYS SCREEN: Add as wish only, Change date (for festivals that go by the moon) and Make it a paid holiday. Staff who cannot edit the list do not see the wish-only days, nor any greeting before 1 January 2027. PASTE-A-LINK REMINDER for Super Admins now starts on 4 January 2027 instead of 30 December." },
   { date:"28 Dec 2026", summary:"Built on 2026-12-28T01:00:00Z, on top of 2026-12-27T23:30:00Z. No SQL. TILES FOR EVERYONE: every sign-in opens on the tiles with the dashboard beside them; the question Which screen do you want is gone. RIBBON: press your name at the top right, Menu style, Ribbon. It lasts till sign-out; the next sign-in opens the tiles. GUIDE & ASK: one tile (and one ribbon menu) for Guide Me, Ask about an order and Ask anything. It opens on the right: in the dashboard's place on Home, beside the page on every other screen, which gets narrower and stays usable. The yellow button on the top bar opens the same; Alt + G goes straight to Guide Me. Ask anything shows only for the posts that have it. MAINTENANCE › MENU USE (Super Admins): how many people opened the ribbon, week by week, and who. USER MANUAL: the page about the start-up film is hidden from everyone but Super Admins till 1 January 2027. The film, the greeting and the new name still start by themselves on that day." },
@@ -87121,7 +87180,7 @@ async function mreqRaise({ kind, shape, value, po, sl, by, area, where, target }
   if(!th.length) throw new Error("The "+postLabel(pk)+" post is empty — contact "+POST_VACANT_CONTACT+".");
   // the same request already open: no second card
   { const q = await sb.from("master_req_tbl").select("*").eq("status","open").eq("kind",kind).ilike("value",value);
-    if(!q.error){ const same = (q.data||[]).find(x=>String(x.shape||"")===String(shape||"") && String(x.po_no||"")===String((po&&po.po_no)||"") && String(x.po_sl==null?"":x.po_sl)===String(sl==null?"":sl));
+    if(!q.error){ const same = (q.data||[]).find(x=>String(x.shape||"")===String(shape||"") && String(x.po_no||"")===String((po&&po.po_no)||"") && String(x.po_sl==null?"":x.po_sl)===String(sl==null?"":sl) && JSON.stringify((x.target&&x.target.pl&&[x.target.pl.item,x.target.pl.part])||0)===JSON.stringify((target&&target.pl&&[target.pl.item,target.pl.part])||0));
       if(same) return { r:same, holders:th, post:pk, again:true }; } }
   const today = toISODate(new Date()); const due = wdAdd(today, 1);
   const base = { kind, shape:shape||null, value, po_no:(po&&po.po_no)||null, po_sl:sl==null||sl===""?null:Number(sl),
@@ -87132,7 +87191,7 @@ async function mreqRaise({ kind, shape, value, po, sl, by, area, where, target }
   for(const n of th){
     let dept = null; try{ const e = await sb.from("employee_tbl").select("department").eq("employee_name",n).limit(1).maybeSingle(); dept = (e.data && e.data.department) || null; }catch(e){}
     await sb.from("task_tbl").insert({ title:"Master request — "+what, ref:"MREQ:"+r.id+":"+n, department:dept, assignee:n, due_date:due, status:"open", labels:[MREQ_LBL], links:[], checklists:[],
-      notes:"Asked by "+by+(wh ? " — stuck at "+wh : "")+(r.vendor?" ("+r.vendor+")":"")+(r.contract?" · contract "+r.contract:"")+".\n\nAdd it to the "+(MREQ_KIND[kind]||"").toLowerCase()+" master, or point to the right value already in the master"+(r.po_no||r.target?" — the line that is waiting fills itself":"")+". "+
+      notes:"Asked by "+by+(wh ? " — stuck at "+wh : "")+(r.vendor?" ("+r.vendor+")":"")+(r.contract?" · contract "+r.contract:"")+".\n\n"+(target&&target.pl ? "Open the request and give the code and its meaning, e.g. EHA — Electro-hydraulic actuator, or pick a code already in use; it then shows in the list of Add a price" : "Add it to the "+(MREQ_KIND[kind]||"").toLowerCase()+" master, or point to the right value already in the master"+(r.po_no||r.target?" — the line that is waiting fills itself":""))+". "+
         (pk==="technical_head" ? "Not done by "+fmtDMY(due)+" (1 working day): your work in the app stops until it is done." : "Due "+fmtDMY(due)+" (1 working day).")+
         " Any "+postLabel(pk)+" post holder can do it; the card closes for all." });
   }
@@ -87144,6 +87203,7 @@ async function mreqRaise({ kind, shape, value, po, sl, by, area, where, target }
 const MREQ_FILL = { po_register_items:["shape","spec","grade","count_uom"], grn_items:["shape","spec","grade","uom"] };
 async function mreqResolve(req, how, val, by){
   val = String(val||"").trim(); if(!val) throw new Error("Give the value.");
+  const rpl = req.target && req.target.pl; if(rpl){ const bad = plReqCheck(rpl.part, val); if(bad) throw new Error(bad); }   // 2026-12-28T04:00:00Z: price list code
   if(how==="add"){
     if(["shape","spec","grade"].includes(req.kind)){
       const t = req.kind==="shape" ? "materials_shape" : req.kind==="spec" ? "material_spec" : "grade_tbl";
@@ -87180,12 +87240,13 @@ async function mreqMasterList(req){
   else if(req.kind==="uom") r = await sb.from("uom_tbl").select("uom");
   else if(req.kind==="tagging") return MREQ_TAG_BASIS.slice();
   else if(req.kind==="vendor") r = await sb.from("vendor_tbl").select("vendor_name").ilike("vendor_name","%"+String(req.value||"").slice(0,4)+"%").limit(60);
+  else if(req.target && req.target.pl){ await plReqCodesLoad(); const m = PL_CODE_MEANING[req.target.pl.part]||{}; return Object.keys(m).map(c=>c+" — "+m[c]).sort(); }   // 2026-12-28T04:00:00Z
   else return null;
   return Array.from(new Set(((r&&r.data)||[]).map(x=>x.shape||x.material_spec||x.material_grade||x.uom||x.vendor_name).filter(Boolean))).sort();
 }
 function MreqResolveModal({ req, user, onClose, onDone }){
-  const canAdd = ["shape","spec","grade","uom","tagging"].includes(req.kind);
-  const [how,setHow] = useState(canAdd ? "add" : "done"); const [v,setV] = useState(req.kind==="tagging" ? (MREQ_TAG_BASIS.includes(req.value)?req.value:"") : (req.value||"")); const [ex,setEx] = useState(""); const [list,setList] = useState(null); const [busy,setBusy] = useState(false); const [ok,setOk] = useState("");
+  const canAdd = ["shape","spec","grade","uom","tagging"].includes(req.kind); const isPl = !!(req.target && req.target.pl);   // 2026-12-28T04:00:00Z: a price list code
+  const [how,setHow] = useState(canAdd ? "add" : "done"); const [v,setV] = useState(req.kind==="tagging" ? (MREQ_TAG_BASIS.includes(req.value)?req.value:"") : isPl ? "" : (req.value||"")); const [ex,setEx] = useState(""); const [list,setList] = useState(null); const [busy,setBusy] = useState(false); const [ok,setOk] = useState("");
   useEffect(()=>{ (async()=>{ try{ setList(await mreqMasterList(req)); }catch(e){ setList(null); } })(); },[req.id]);
   const go = async()=>{ setBusy(true);
     try{ const emp = await pgEmp(user); const me = (emp && emp.employee_name) || user.username || "";
@@ -87193,17 +87254,17 @@ function MreqResolveModal({ req, user, onClose, onDone }){
     catch(e){ alert(e.message||e); } finally{ setBusy(false); } };
   const near = (list||[]).filter(x=>{ const a = brK(x).replace(/[^a-z0-9]/g,""), b = brK(req.value).replace(/[^a-z0-9]/g,""); return a && b && (a.includes(b) || b.includes(a)); });
   const inBox = (dis)=> req.kind==="tagging" ? h("select",{value:v,disabled:dis,onChange:e=>setV(e.target.value),style:{...inputStyle,width:260,padding:"3px 6px",fontSize:12.5,marginLeft:4}}, h("option",{value:""},"— pick —"), MREQ_TAG_BASIS.map(x=>h("option",{key:x,value:x},x)))
-    : h("input",{value:v,disabled:dis,onChange:e=>setV(e.target.value),style:{...inputStyle,width:260,padding:"3px 6px",fontSize:12.5,marginLeft:4}});
+    : h("input",{value:v,disabled:dis,placeholder:isPl?"CODE — meaning":undefined,onChange:e=>setV(e.target.value),style:{...inputStyle,width:260,padding:"3px 6px",fontSize:12.5,marginLeft:4}});
   return h("div",{onClick:e=>{ if(e.target===e.currentTarget) onClose(); },style:{position:"fixed",inset:0,background:"rgba(0,0,0,.45)",zIndex:4100,display:"flex",alignItems:"flex-start",justifyContent:"center",padding:"60px 12px"}},
     h("div",{style:{background:"#fff",borderRadius:10,width:580,maxWidth:"100%",padding:"14px 18px"}},
       h("div",{style:{fontWeight:700,fontSize:15,marginBottom:4}},"Master request #"+req.id),
       h("div",{style:{fontSize:12.5,marginBottom:10,color:colors.muted}}, mreqWhat(req)+" · asked by "+(req.requested_by||"")+(mreqWhere(req)?" · stuck at "+mreqWhere(req):"")+(req.vendor?" · "+req.vendor:"")+" · due "+fmtDMY(req.due_at)),
       near.length ? h("div",{style:{fontSize:12,background:"#fff4d6",padding:"6px 8px",borderRadius:4,marginBottom:8}},"Close to what is already in the master: ",h("b",null,near.slice(0,6).join(" · ")),". If it is one of these, use it — do not add a second spelling.") : null,
       canAdd ? h("label",{style:{display:"block",fontSize:13,marginBottom:6}}, h("input",{type:"radio",checked:how==="add",onChange:()=>setHow("add")}), req.kind==="tagging" ? " Set the tagging basis of "+(req.shape||"the shape")+": " : " Add to the master: ", inBox(how!=="add")) : null,
-      !canAdd ? h("label",{style:{display:"block",fontSize:13,marginBottom:6}}, h("input",{type:"radio",checked:how==="done",onChange:()=>setHow("done")})," Added on its own screen ("+(MREQ_KIND[req.kind]||"master")+") as: ", inBox(how!=="done")) : null,
+      !canAdd ? h("label",{style:{display:"block",fontSize:13,marginBottom:6}}, h("input",{type:"radio",checked:how==="done",onChange:()=>setHow("done")}), isPl ? " New code and its meaning: " : " Added on its own screen ("+(MREQ_KIND[req.kind]||"master")+") as: ", inBox(how!=="done")) : null,
       (list && list.length && req.kind!=="tagging") ? h("label",{style:{display:"block",fontSize:13,marginBottom:10}}, h("input",{type:"radio",checked:how==="use",onChange:()=>setHow("use")})," Use one already in the master: ",
         h("select",{value:ex,disabled:how!=="use",onChange:e=>setEx(e.target.value),style:{...inputStyle,width:260,padding:"3px 6px",fontSize:12.5,marginLeft:4}}, h("option",{value:""},"— pick —"), list.map(x=>h("option",{key:x,value:x},x)))) : null,
-      !canAdd ? h("div",{style:{fontSize:11.5,color:colors.muted,marginBottom:8}},"Add it first on its own screen, then come back and press Done — the requester is told what it is called.") : null,
+      !canAdd ? h("div",{style:{fontSize:11.5,color:colors.muted,marginBottom:8}}, isPl ? "Example: EHA — Electro-hydraulic actuator. The code becomes part of the model code, so keep it short, in capitals. It shows in the list as soon as you save, and the requester is told." : "Add it first on its own screen, then come back and press Done — the requester is told what it is called.") : null,
       ok ? h("div",{style:{fontSize:12.5,color:"#0f6a4c",fontWeight:700,marginBottom:6}},ok) : null,
       h("div",{style:{display:"flex",gap:8,justifyContent:"flex-end"}},
         h("button",{onClick:onClose,style:btnSmall},"Close"),
@@ -87230,11 +87291,11 @@ function MreqAskHost({ user }){
       h("div",{style:{fontSize:12,color:colors.muted,margin:"2px 0 6px"}},"Not in the list? Ask for it to be added — you are not to type around the master."),
       S.where ? h("div",{style:{fontSize:12,background:"#f4f2ea",borderRadius:5,padding:"5px 8px"}},"Where: ",h("b",null,S.where)) : null,
       h("span",{style:lab},"What is missing",h("span",{style:{color:"#c0262d"}}," *")),
-      h("select",{"data-testid":"mreq-kind",value:kind,disabled:!!done || (!!S.kind && S.kind!=="other"),onChange:e=>setKind(e.target.value),style:{...inputStyle,width:"100%"}}, Object.entries(MREQ_KIND).map(([k,l])=>h("option",{key:k,value:k},l))),
+      h("select",{"data-testid":"mreq-kind",value:kind,disabled:!!done || !!S.lockKind || (!!S.kind && S.kind!=="other"),onChange:e=>setKind(e.target.value),style:{...inputStyle,width:"100%"}}, Object.entries(MREQ_KIND).map(([k,l])=>h("option",{key:k,value:k},l))),
       MREQ_SHAPED.includes(kind) ? h(React.Fragment,null, h("span",{style:lab},"Shape",h("span",{style:{color:"#c0262d"}}," *")), h("input",{"data-testid":"mreq-shape",value:shape,disabled:!!done,onChange:e=>setShape(e.target.value),style:{...inputStyle,width:"100%",boxSizing:"border-box"}})) : null,
       h("span",{style:lab}, kind==="tagging" ? "Tagging basis wanted" : "Exactly as it should appear", h("span",{style:{color:"#c0262d"}}," *")),
       kind==="tagging" ? h("select",{"data-testid":"mreq-value",value:v,disabled:!!done,onChange:e=>setV(e.target.value),style:{...inputStyle,width:"100%"}}, h("option",{value:""},"— pick —"), MREQ_TAG_BASIS.map(x=>h("option",{key:x,value:x},x)))
-        : h("input",{"data-testid":"mreq-value",value:v,disabled:!!done,onChange:e=>setV(e.target.value),placeholder:"e.g. Stud-Metric-M16-90",style:{...inputStyle,width:"100%",boxSizing:"border-box"}}),
+        : h("input",{"data-testid":"mreq-value",value:v,disabled:!!done,onChange:e=>setV(e.target.value),placeholder:S.placeholder||"e.g. Stud-Metric-M16-90",style:{...inputStyle,width:"100%",boxSizing:"border-box"}}),
       h("div",{style:{fontSize:11.5,color:colors.muted,marginTop:6}},"Goes to the ",h("b",null,postLabel(post))," post",holders.length?" — "+holders.join(" or "):" (empty — contact "+POST_VACANT_CONTACT+")",", on their task board (Master requests), due in 1 working day."),
       err ? h("div",{style:{fontSize:12.5,color:"#a3312a",marginTop:8}},err) : null,
       done ? h("div",{"data-testid":"mreq-sent",style:{marginTop:10,background:"#e9f6ef",border:"1px solid #9fd3b6",borderRadius:6,padding:"8px 10px",fontSize:12.5,color:"#0f5a3d"}},
